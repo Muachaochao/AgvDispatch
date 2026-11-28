@@ -184,6 +184,32 @@ var invalidPocketPlan = TransportRouteWindows.Plan(
     invalidPocketMap, options);
 Check(invalidPocketPlan.Count == 1 && invalidPocketPlan[0].Final,
     "充电候车或可穿行属性不合规的旁停位不得被当作停车窗口终点。");
+
+// B07-R9 look-ahead merge: a free following window is taken in one go and the pocket detour is cut out.
+var pocketNodeIndex = pocketNodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
+var pocketEdgeIndex = pocketEdges.ToDictionary(edge => edge.Id, StringComparer.OrdinalIgnoreCase);
+MapNode? FindPocketNode(string id) => pocketNodeIndex.GetValueOrDefault(id);
+var mergedPocket = TransportRouteWindows.MergeAhead(pocketPlan, 0, 24, FindPocketNode, pocketEdgeIndex, _ => true);
+Check(mergedPocket.Absorbed == 1 && mergedPocket.PocketsSkipped == 1 && mergedPocket.Windows.Count == 1 &&
+      mergedPocket.Windows[0].Final && mergedPocket.Windows[0].Index == 0 &&
+      mergedPocket.Windows[0].Path.SequenceEqual(["P-START", "P-B", "P-C", "P-D", "P-END"]) &&
+      mergedPocket.Windows[0].EdgeIds.SequenceEqual(["PB", "BC", "CD", "DE"]) &&
+      !mergedPocket.Windows[0].ResourceIds.Contains("P-LOCK") &&
+      mergedPocket.Windows[0].ResourceIds.Contains("P-R4"),
+    "后续窗口空闲时应合并为一个窗口直行通过，跳过旁停位进出且不占旁停位资源。");
+var refusedMerge = TransportRouteWindows.MergeAhead(pocketPlan, 0, 24, FindPocketNode, pocketEdgeIndex,
+    candidate => !candidate.ResourceIds.Contains("P-R4"));
+Check(refusedMerge.Absorbed == 0 && ReferenceEquals(refusedMerge.Windows, pocketPlan),
+    "后续窗口资源不可用时不得合并，保持原旁停位窗口。");
+var cappedMerge = TransportRouteWindows.MergeAhead(pocketPlan, 0, 3, FindPocketNode, pocketEdgeIndex, _ => true);
+Check(cappedMerge.Absorbed == 0, "合并后超过合并上限时不得合并。");
+var lastMerge = TransportRouteWindows.MergeAhead(pocketPlan, 1, 24, FindPocketNode, pocketEdgeIndex, _ => true);
+Check(lastMerge.Absorbed == 0, "末窗口无可合并的后续窗口。");
+Check(new DispatchTaskStepOptions { RollingWindowMergeMaximumEdges = 50, RollingWindowHardMaximumEdges = 40,
+          RollingWindowMaximumEdges = 12 }.GetConfigurationError() is not null &&
+      new DispatchTaskStepOptions { RollingWindowMergeMode = "Bogus" }.GetConfigurationError() is not null &&
+      new DispatchTaskStepOptions().GetConfigurationError() is null,
+    "合并上限不得超过硬上限，合并模式必须有效，默认配置有效。");
 try
 {
     TransportRouteWindows.Plan(
