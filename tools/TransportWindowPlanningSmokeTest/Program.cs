@@ -210,6 +210,9 @@ Check(new DispatchTaskStepOptions { RollingWindowMergeMaximumEdges = 50, Rolling
       new DispatchTaskStepOptions { RollingWindowMergeMode = "Bogus" }.GetConfigurationError() is not null &&
       new DispatchTaskStepOptions().GetConfigurationError() is null,
     "合并上限不得超过硬上限，合并模式必须有效，默认配置有效。");
+var legacyHardCap = new DispatchTaskStepOptions { RollingWindowHardMaximumEdges = 12 };
+Check(legacyHardCap.RollingWindowMergeMaximumEdges == 12 && legacyHardCap.GetConfigurationError() is null,
+    "未配置合并上限的旧实例应沿用较小的硬上限。");
 try
 {
     TransportRouteWindows.Plan(

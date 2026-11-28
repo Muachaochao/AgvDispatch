@@ -5,6 +5,7 @@ namespace AgvDispatch.Service;
 public sealed class DispatchTaskStepOptions
 {
     public const string SectionName = "DispatchTaskSteps";
+    private int? configuredMergeMaximumEdges;
 
     public bool Enabled { get; set; } = true;
     public int PollIntervalMs { get; set; } = 500;
@@ -34,7 +35,13 @@ public sealed class DispatchTaskStepOptions
     // none of the added resources on another active vehicle's remaining route), issue them as ONE window
     // so the vehicle does not stop and renew at every safe point / lay-by pocket. A lay-by pocket at a
     // merged junction is skipped (anchor -> pocket -> anchor detour removed). 0 = off (old behaviour).
-    public int RollingWindowMergeMaximumEdges { get; set; } = 24;
+    public int RollingWindowMergeMaximumEdges
+    {
+        get => configuredMergeMaximumEdges ?? (RollingWindowHardMaximumEdges > 0
+            ? Math.Min(24, RollingWindowHardMaximumEdges)
+            : 24);
+        set => configuredMergeMaximumEdges = value;
+    }
     public string RollingWindowMergeMode { get; set; } = RollingWindowMergeModes.Uncontended;
 
     // D6 fail-safe watchdogs are used only when the task has no template node
@@ -75,8 +82,9 @@ public sealed class DispatchTaskStepOptions
         if (!RollingWindowBoundaries.IsKnown(RollingWindowBoundary))
             return "DispatchTaskSteps:RollingWindowBoundary必须是NearestSafeStop或FarthestWithinMaximum。";
         if (PartialWindowMinimumEdges < 1) return "DispatchTaskSteps:PartialWindowMinimumEdges必须大于0。";
-        if (RollingWindowMergeMaximumEdges is < 0 or > 1000)
-            return "DispatchTaskSteps:RollingWindowMergeMaximumEdges必须在0到1000之间。";
+        if (RollingWindowMergeMaximumEdges is < 0 or > 1000 ||
+            RollingWindowHardMaximumEdges > 0 && RollingWindowMergeMaximumEdges > RollingWindowHardMaximumEdges)
+            return "DispatchTaskSteps:RollingWindowMergeMaximumEdges必须在0到硬上限之间。";
         if (!RollingWindowMergeModes.IsKnown(RollingWindowMergeMode))
             return "DispatchTaskSteps:RollingWindowMergeMode必须是Uncontended或Available。";
         if (SelectAgvTimeoutSeconds is < 0 or > 604800)
