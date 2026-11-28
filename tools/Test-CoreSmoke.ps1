@@ -14,6 +14,7 @@ $projects = @(
     'tools/DatabaseBackupSmokeTest/DatabaseBackupSmokeTest.csproj',
     'tools/DatabaseConnectionSettingsSmokeTest/DatabaseConnectionSettingsSmokeTest.csproj',
     'tools/TrafficWindowRollbackSmokeTest/TrafficWindowRollbackSmokeTest.csproj',
+    'tools/TransportWindowPlanningSmokeTest/TransportWindowPlanningSmokeTest.csproj',
     'tools/DispatchPreSendSafetySmokeTest/DispatchPreSendSafetySmokeTest.csproj',
     'tools/OutboxVehicleConcurrencySmokeTest/OutboxVehicleConcurrencySmokeTest.csproj',
     'tools/DispatchTimeoutHoldSmokeTest/DispatchTimeoutHoldSmokeTest.csproj',
