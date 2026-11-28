@@ -157,6 +157,13 @@ public sealed class TrafficSegmentReleaseInspector(ISqlSugarClient database, IAc
             throw new InvalidDataException("原命令/路线的地图版本缺失或不是活动版本。");
         var payload = JsonSerializer.Deserialize<AgvTransportCommandPayload>(command.PayloadJson, JsonOptions)
             ?? throw new InvalidDataException("原运输载荷无效。");
+        // B07-R9: between "next window acquired" and "next window command sent" the step's route request already
+        // describes window N+1 while the sent command is still window N. That is an expected transient, not a
+        // corrupt payload: keep every lease (the window boundary release has already run) and say so plainly.
+        if (payload.Windows.Count > 0 && payload.WindowIndex >= 0 && payload.WindowIndex < payload.Windows.Count &&
+            !(JsonSerializer.Deserialize<string[]>(request.EdgeIds) ?? []).SequenceEqual(
+                payload.Windows[payload.WindowIndex].EdgeIds, StringComparer.OrdinalIgnoreCase))
+            throw new InvalidDataException(TrafficSegmentReleaseReasons.WindowSwitchInProgress);
         var frozen = TransportRouteSnapshots.Read(command);
         var recaptured = TransportRouteSnapshots.Capture(task.TaskId,stepId,command.CommandId,vehicle,command.PayloadJson,map,request);
         if (TransportRouteSnapshots.Serialize(frozen) != TransportRouteSnapshots.Serialize(recaptured))
@@ -208,4 +215,10 @@ public sealed class TrafficSegmentReleaseInspector(ISqlSugarClient database, IAc
         TrafficSegmentProgressSummary? Progress);
     internal sealed record RequestTransition(string StepId,string BeforeState,string BeforeResourceIds,
         string AfterState,string AfterResourceIds,string AfterReason);
+}
+
+public static class TrafficSegmentReleaseReasons
+{
+    public const string WindowSwitchInProgress =
+        "切窗过渡中：路权已转到下一窗口，新窗口命令尚未确认发送；本轮保持原占用，新命令发送后再核验。";
 }

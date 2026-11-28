@@ -29,6 +29,13 @@ public sealed class DispatchTaskStepOptions
     // unknown holder (charging, manual, parked, unreadable command) keeps the atomic window.
     public bool PartialWindowAcquisition { get; set; } = true;
     public int PartialWindowMinimumEdges { get; set; } = 1;
+    // B07-R9 look-ahead merge: when a vehicle stopped at a window boundary can take the following
+    // planned window(s) as well (all resources free, no vehicle body on them and - in mode Uncontended -
+    // none of the added resources on another active vehicle's remaining route), issue them as ONE window
+    // so the vehicle does not stop and renew at every safe point / lay-by pocket. A lay-by pocket at a
+    // merged junction is skipped (anchor -> pocket -> anchor detour removed). 0 = off (old behaviour).
+    public int RollingWindowMergeMaximumEdges { get; set; } = 24;
+    public string RollingWindowMergeMode { get; set; } = RollingWindowMergeModes.Uncontended;
 
     // D6 fail-safe watchdogs are used only when the task has no template node
     // and no persisted task-parameter timeout. An explicit template or saved
@@ -68,6 +75,10 @@ public sealed class DispatchTaskStepOptions
         if (!RollingWindowBoundaries.IsKnown(RollingWindowBoundary))
             return "DispatchTaskSteps:RollingWindowBoundary必须是NearestSafeStop或FarthestWithinMaximum。";
         if (PartialWindowMinimumEdges < 1) return "DispatchTaskSteps:PartialWindowMinimumEdges必须大于0。";
+        if (RollingWindowMergeMaximumEdges is < 0 or > 1000)
+            return "DispatchTaskSteps:RollingWindowMergeMaximumEdges必须在0到1000之间。";
+        if (!RollingWindowMergeModes.IsKnown(RollingWindowMergeMode))
+            return "DispatchTaskSteps:RollingWindowMergeMode必须是Uncontended或Available。";
         if (SelectAgvTimeoutSeconds is < 0 or > 604800)
             return "DispatchTaskSteps:SelectAgvTimeoutSeconds必须在0到604800之间。";
         if (!TaskTemplateExecutionPolicy.IsKnownTimeoutAction(DefaultTimeoutAction))
@@ -86,4 +97,16 @@ public static class RollingWindowBoundaries
     public static bool IsKnown(string? value) =>
         string.Equals(value, NearestSafeStop, StringComparison.OrdinalIgnoreCase) ||
         string.Equals(value, FarthestWithinMaximum, StringComparison.OrdinalIgnoreCase);
+}
+
+public static class RollingWindowMergeModes
+{
+    /// <summary>Merge only when no added resource lies on another active vehicle's remaining route.</summary>
+    public const string Uncontended = "Uncontended";
+    /// <summary>Merge whenever the added resources are free now (more aggressive).</summary>
+    public const string Available = "Available";
+
+    public static bool IsKnown(string? value) =>
+        string.Equals(value, Uncontended, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(value, Available, StringComparison.OrdinalIgnoreCase);
 }

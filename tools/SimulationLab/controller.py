@@ -1726,6 +1726,9 @@ class Runtime:
             # After the private signal table is bound: the charging runtime's communication file mirrors the PLC.
             self._apply_charging_priority(configuration.get('chargingPriorityTest'), settings, robots, target, port)
             if configuration.get('chargingPriorityTest'):
+                # B07-R9: isolated simulation releases the passed charging approach road progressively
+                # (production default stays off; see ChargingOptions.ProgressiveApproachRelease).
+                settings['Charging']['ProgressiveApproachRelease'] = True
                 settings['Charging']['EstimatedGainPercentPerMinuteByVehicle'] = {
                     vehicle['id']: vehicle['chargingGainPercentPerHour'] / 60 for vehicle in configuration['vehicles']}
             if configuration.get('chargingPriorityTest'):

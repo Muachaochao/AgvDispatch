@@ -322,6 +322,80 @@ public static class TransportRouteWindows
             .ToArray();
     }
 
+    /// <summary>
+    /// B07-R9 look-ahead merge. <paramref name="windows"/>[<paramref name="nextIndex"/>] is about to be
+    /// requested while the vehicle stands at its source. Append the following planned windows one by one
+    /// while the merged window stays within <paramref name="maximumEdges"/> and <paramref name="canTake"/>
+    /// accepts the merged candidate. A lay-by pocket at a junction (window ends anchor->pocket and the next
+    /// starts pocket->anchor) is cut out, so the vehicle drives straight through. The merged window ends at
+    /// a stop the planner had already chosen, so no new stop is invented. Returns the input list unchanged
+    /// when nothing can be merged; otherwise the re-indexed list and the number of windows absorbed.
+    /// </summary>
+    public static (IReadOnlyList<AgvTransportRouteWindow> Windows, int Absorbed, int PocketsSkipped) MergeAhead(
+        IReadOnlyList<AgvTransportRouteWindow> windows, int nextIndex, int maximumEdges,
+        Func<string, MapNode?> findNode, IReadOnlyDictionary<string, MapEdge> edges,
+        Func<AgvTransportRouteWindow, bool> canTake)
+    {
+        ArgumentNullException.ThrowIfNull(windows);
+        ArgumentNullException.ThrowIfNull(findNode);
+        ArgumentNullException.ThrowIfNull(edges);
+        ArgumentNullException.ThrowIfNull(canTake);
+        if (maximumEdges <= 0 || nextIndex < 0 || nextIndex >= windows.Count - 1) return (windows, 0, 0);
+        var merged = windows[nextIndex];
+        var absorbed = 0;
+        var pockets = 0;
+        for (var j = nextIndex + 1; j < windows.Count && !merged.Final; j++)
+        {
+            var following = windows[j];
+            if (!string.Equals(merged.Destination, following.Source, StringComparison.OrdinalIgnoreCase)) break;
+            IReadOnlyList<string> path;
+            IReadOnlyList<string> edgeIds;
+            var pocket = IsLayByJunction(merged, following, findNode);
+            if (pocket)
+            {
+                path = [.. merged.Path.Take(merged.Path.Count - 1), .. following.Path.Skip(2)];
+                edgeIds = [.. merged.EdgeIds.Take(merged.EdgeIds.Count - 1), .. following.EdgeIds.Skip(1)];
+            }
+            else
+            {
+                path = [.. merged.Path, .. following.Path.Skip(1)];
+                edgeIds = [.. merged.EdgeIds, .. following.EdgeIds];
+            }
+            if (edgeIds.Count > maximumEdges || path.Count != edgeIds.Count + 1) break;
+            var nodes = new MapNode[path.Count];
+            var known = true;
+            for (var i = 0; i < path.Count; i++)
+            {
+                if (findNode(path[i]) is not { } node) { known = false; break; }
+                nodes[i] = node;
+            }
+            if (!known || edgeIds.Any(id => !edges.ContainsKey(id))) break;
+            var candidate = merged with
+            {
+                Destination = following.Destination,
+                Path = path,
+                EdgeIds = edgeIds,
+                ResourceIds = Resources(nodes, edgeIds, edges),
+                Final = following.Final
+            };
+            if (!canTake(candidate)) break;
+            merged = candidate;
+            absorbed++;
+            if (pocket) pockets++;
+        }
+        if (absorbed == 0) return (windows, 0, 0);
+        var result = windows.Take(nextIndex).Append(merged).Concat(windows.Skip(nextIndex + 1 + absorbed))
+            .Select((window, index) => window with { Index = index }).ToArray();
+        return (result, absorbed, pockets);
+    }
+
+    private static bool IsLayByJunction(AgvTransportRouteWindow first, AgvTransportRouteWindow second,
+        Func<string, MapNode?> findNode) =>
+        first.Path.Count >= 2 && second.Path.Count >= 3 &&
+        first.Destination.StartsWith("SIM-ROAD-HOLD-", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(first.Path[^2], second.Path[1], StringComparison.OrdinalIgnoreCase) &&
+        findNode(first.Destination) is { AllowTransitThrough: false };
+
     internal static bool IsStableStop(MapNode node, Func<MapNode, bool>? canStageAt) =>
         node is { Enabled: true, AllowTrafficStop: not false } &&
             node.Type is MapNodeType.Station or MapNodeType.WaitingPoint or MapNodeType.ChargingPoint or MapNodeType.Intersection &&

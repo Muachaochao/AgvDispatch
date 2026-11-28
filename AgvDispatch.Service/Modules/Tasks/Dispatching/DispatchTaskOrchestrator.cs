@@ -929,6 +929,44 @@ public sealed partial class DispatchTaskOrchestrator(
         var boundBay = await BoundWaitingBayAsync(task.TaskId, command.StepId, cancellationToken);
         windows = AttachWaitingBay(windows, nextIndex, boundBay);
         next = windows[nextIndex];
+        if (_stepOptions.RollingWindowMergeMaximumEdges > 0 && map is not null && boundBay is null &&
+            !next.Final && occupiedEdges is not null)
+        {
+            // B07-R9: take the following free windows in one go instead of stopping at every boundary.
+            var unavailableNow = await trafficResources.GetUnavailableResourceIdsAsync(task.TaskId, cancellationToken);
+            if (!next.ResourceIds.Any(unavailableNow.Contains) && !IsPhysicallyBlocked(next))
+            {
+                var contested = string.Equals(_stepOptions.RollingWindowMergeMode, RollingWindowMergeModes.Uncontended,
+                        StringComparison.OrdinalIgnoreCase)
+                    ? await trafficResources.GetOthersRemainingRouteResourceIdsAsync(task.TaskId, cancellationToken)
+                    : null;
+                var own = next.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var keep = retained ?? [];
+                var currentMap = map;
+                var merge = TransportRouteWindows.MergeAhead(windows, nextIndex,
+                    Math.Min(_stepOptions.RollingWindowMergeMaximumEdges,
+                        _stepOptions.RollingWindowHardMaximumEdges > 0 ? _stepOptions.RollingWindowHardMaximumEdges : int.MaxValue),
+                    currentMap.Graph.FindRouteNode, currentMap.Graph.Edges,
+                    candidate => !candidate.ResourceIds.Any(unavailableNow.Contains) &&
+                                 !candidate.EdgeIds.Any(occupiedEdges.Contains) &&
+                                 (contested is null || !candidate.ResourceIds.Any(id => !own.Contains(id) && contested.Contains(id))));
+                if (merge.Absorbed > 0)
+                {
+                    windows = merge.Windows;
+                    next = windows[nextIndex];
+                    if (keep.Count > 0)
+                    {
+                        next = next with { ResourceIds = next.ResourceIds.Concat(keep)
+                            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray() };
+                        windows = windows.Select((window, index) => index == nextIndex ? next : window).ToArray();
+                    }
+                    logger.LogInformation(
+                        "前方窗口空闲，合并后续窗口连续通行：合并{Absorbed}个窗口，跳过旁停位{Pockets}个，{From}→{To}，{Edges}段。TaskId={TaskId}, StepId={StepId}, VehicleId={VehicleId}",
+                        merge.Absorbed, merge.PocketsSkipped, next.Source, next.Destination, next.EdgeIds.Count,
+                        task.TaskId, command.StepId, task.VehicleId);
+                }
+            }
+        }
         if (_stepOptions.PartialWindowAcquisition && map is not null &&
             (boundBay is null || task.Stage == DispatchTaskStage.GoingToDumper))
         {

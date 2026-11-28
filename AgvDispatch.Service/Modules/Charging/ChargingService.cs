@@ -415,6 +415,8 @@ public sealed partial class ChargingService : IsolatedBackgroundService, IChargi
             if(status.State!=AgvTransportTaskState.Completed)
             {
                 if(TimedOut(row,options.NavigationTimeoutSeconds)){Hold(row,"充电导航超时，保留充电位及路权。");return;}
+                if(!exiting&&!returning&&status.State==AgvTransportTaskState.GoingToDestination)
+                    await port.ReleasePassedApproachAsync(row,ct);
                 return;
             }
             var target=returning?row.Route!.ReturnSiteId:exiting?row.Site!.ExitSiteId:row.Site!.ChargingSiteId;
