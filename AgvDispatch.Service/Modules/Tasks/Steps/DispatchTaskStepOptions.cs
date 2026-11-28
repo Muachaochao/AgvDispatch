@@ -75,9 +75,8 @@ public sealed class DispatchTaskStepOptions
         if (!RollingWindowBoundaries.IsKnown(RollingWindowBoundary))
             return "DispatchTaskSteps:RollingWindowBoundary必须是NearestSafeStop或FarthestWithinMaximum。";
         if (PartialWindowMinimumEdges < 1) return "DispatchTaskSteps:PartialWindowMinimumEdges必须大于0。";
-        if (RollingWindowMergeMaximumEdges is < 0 or > 1000 ||
-            RollingWindowHardMaximumEdges > 0 && RollingWindowMergeMaximumEdges > RollingWindowHardMaximumEdges)
-            return "DispatchTaskSteps:RollingWindowMergeMaximumEdges必须在0到硬上限之间。";
+        if (RollingWindowMergeMaximumEdges is < 0 or > 1000)
+            return "DispatchTaskSteps:RollingWindowMergeMaximumEdges必须在0到1000之间。";
         if (!RollingWindowMergeModes.IsKnown(RollingWindowMergeMode))
             return "DispatchTaskSteps:RollingWindowMergeMode必须是Uncontended或Available。";
         if (SelectAgvTimeoutSeconds is < 0 or > 604800)
