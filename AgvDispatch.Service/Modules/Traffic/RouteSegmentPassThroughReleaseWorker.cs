@@ -131,6 +131,12 @@ public sealed class RouteSegmentPassThroughReleaseWorker(
         var key = $"{state}:{reason}:{heldReasons}";
         if (_lastReason.TryGetValue(step.StepId, out var previous) && previous == key) return;
         _lastReason[step.StepId] = key;
+        if (reason == AgvDispatch.Infrastructure.Traffic.TrafficSegmentReleaseReasons.WindowSwitchInProgress)
+        {
+            logger.LogDebug("通过即释放观察（切窗过渡）。TaskId={TaskId}, StepId={StepId}, VehicleId={VehicleId}",
+                step.TaskId, step.StepId, step.VehicleId);
+            return;
+        }
         logger.LogInformation(
             "通过即释放观察。TaskId={TaskId}, StepId={StepId}, VehicleId={VehicleId}, State={State}, Reason={Reason}, HeldReasons={HeldReasons}, Verified={Verified}",
             step.TaskId, step.StepId, step.VehicleId ?? "", state, reason, heldReasons,
