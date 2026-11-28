@@ -234,6 +234,29 @@ public sealed partial class ChargingRuntimePort(ChargingOptions options, IAgvSta
             dispatch.GetDumperWaitingSites().Any(id => Node(id)?.Id == exit?.Id);
         return ChargingWaitingSitePolicy.ExitParkingResourceIds(exit, site.ResourceId, defer);
     }
+    public async Task<int> ReleasePassedApproachAsync(ChargingSession session,CancellationToken ct)
+    {
+        if(!options.ProgressiveApproachRelease||session.Route is null||session.Site is null||!SameMap(session)||
+           !vehicles.TryGet(session.VehicleId,out var v)||Node(v.CurrentStation??"") is not {} here)return 0;
+        var path=session.Route.ToCharger;
+        var nodes=path.Select(id=>Node(id)?.Id).ToArray();
+        var index=Array.FindIndex(nodes,id=>string.Equals(id,here.Id,StringComparison.OrdinalIgnoreCase));
+        const int keepBehind=2;
+        if(index<=keepBehind)return 0;
+        if(PathResources(path.Take(index-keepBehind+1).ToArray()) is not {} passed||
+           PathResources(path.Skip(index-keepBehind).ToArray()) is not {} ahead)return 0;
+        var keep=new HashSet<string>(ahead.Ids,StringComparer.OrdinalIgnoreCase){session.Site.ResourceId};
+        keep.UnionWith(AdvanceExitParkingResourceIds(session.Site));
+        if(Node(session.Site.ChargingSiteId) is {} point)keep.UnionWith(point.ResourceIds);
+        if(!passed.Ids.Any(id=>!keep.Contains(id)))return 0;
+        var route=session.Route;
+        var all=(route.InboundResourceIds.Length>0?route.InboundResourceIds:route.ResourceIds);
+        // Everything that is not a passed road resource is kept (also inbound resources that are not on the drawn path).
+        var passedOnly=passed.Ids.Where(id=>!keep.Contains(id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        keep.UnionWith(all.Where(id=>!passedOnly.Contains(id)));
+        return await resources.ReleaseStepExceptResourcesAsync(session.SessionId+"-LOCK",keep.ToArray(),
+            "去充电途中：车辆已驶过的来车道路逐段释放（车后保留两个路线节点），充电位与前方道路继续占用。",ct);
+    }
     public async Task<bool> AcquireExitAsync(ChargingSession session,CancellationToken ct)
     {
         if(session.Site is null||!SameMap(session)||PathResources(session.Route!.ExitPath) is not {} path)return false;

@@ -28,6 +28,10 @@ public sealed class ChargingOptions
     public decimal DispatchMinimumBatteryPercent { get; set; } = 20;
     /// <summary>B07-FIX C15: at or above this level, a current that has naturally tapered is a normal full-charge stop.</summary>
     public decimal NearFullBatteryPercent { get; set; } = 95;
+    /// <summary>B07-R9: while driving to the charger, release the approach-road resources the vehicle has already passed
+    /// (two route nodes are kept behind the reported station; the bay, everything ahead and the exit parking stay
+    /// leased). Topological, not the geometric body verifier of the transport steps, so it is off by default.</summary>
+    public bool ProgressiveApproachRelease { get; set; }
     /// <summary>B07-FIX C15: a charge that gains less than ChargeStallMinimumGainPercent within this many minutes is stopped and held.</summary>
     public int ChargeStallMinutes { get; set; } = 20;
     public decimal ChargeStallMinimumGainPercent { get; set; } = 1;
@@ -275,6 +279,9 @@ public interface IChargingRuntimePort
     /// <summary>After the vehicle is verified on the charging point, keep only the bay and the exit path and release the
     /// inbound/return roads it no longer occupies. Returns the number of released leases.</summary>
     Task<int> ShrinkToBayAsync(ChargingSession session, CancellationToken ct) => Task.FromResult(0);
+    /// <summary>B07-R9: release approach resources already passed on the way to the charger (see
+    /// ChargingOptions.ProgressiveApproachRelease). Returns the number of released leases.</summary>
+    Task<int> ReleasePassedApproachAsync(ChargingSession session, CancellationToken ct) => Task.FromResult(0);
     // B07-FIX C8: exit roads are not held while charging; they are acquired as ordinary traffic once the
     // stop is verified. False keeps the session in AwaitingStop (no Hold) until the exit route is free.
     Task<bool> AcquireExitAsync(ChargingSession session, CancellationToken ct) => Task.FromResult(true);
