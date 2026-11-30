@@ -25,7 +25,8 @@ public interface IAgvCommandOutboxRepository
         IReadOnlyList<AgvTransportRouteWindow> windows,
         string? previousVendorTaskId,
         AgvTransportAction? action,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        bool appendWhileMoving = false) =>
         window.Index == 0
             ? TryPrepareTransportStepAsync(taskId, stepId, vehicleId, window.Path, action, cancellationToken)
             : Task.FromResult(false);

@@ -87,6 +87,38 @@ using (var fixture = await Fixture.Create(2))
 
 using (var fixture = await Fixture.Create())
 {
+    const string pocket = "SIM-ROAD-HOLD-CAD2-J0956";
+    await fixture.Call("POCKET", 90, -20);
+    await fixture.Call("PASSER", 10, -10);
+    await fixture.Call("LATE", 100, -1);
+    await fixture.Observe("POCKET", 90, resources: ["R", "S"]);
+    Check((await fixture.Acquire("POCKET", ["R", "S"])).Acquired, "entering vehicle holds junction and pocket");
+    await fixture.Observe("PASSER", 10);
+    Check(!(await fixture.Acquire("PASSER")).Acquired, "through vehicle queues for occupied junction");
+    fixture.Clock.Now = fixture.Clock.Now.AddSeconds(1);
+    await fixture.Manager.ReleaseStepExceptResourcesAsync("POCKET", ["S"], "pocket clear of junction", default);
+    await fixture.Observe("POCKET", 90, resources: ["R", "S"], source: pocket);
+    var denied = await fixture.Acquire("POCKET", ["R", "S"]);
+    Check(!denied.Acquired && denied.BlockingTaskId == "PASSER", "pocket exit yields the junction to an already waiting through vehicle");
+    Check((await fixture.Manager.GetStepHeldResourceIdsAsync("POCKET", "POCKET", default))!.SequenceEqual(["S"]),
+        "waiting to exit retains only the reserved pocket");
+    Check((await fixture.Acquire("PASSER")).Acquired, "queued through vehicle can claim the released junction");
+    fixture.Clock.Now = fixture.Clock.Now.AddSeconds(1);
+    await fixture.Observe("LATE", 100);
+    Check(!(await fixture.Acquire("LATE")).Acquired, "new arrival waits while the through vehicle passes");
+    await fixture.Manager.ReleaseTaskAsync("PASSER", default);
+    Check(!(await fixture.Acquire("LATE")).Acquired, "new arrival cannot repeatedly overtake the queued pocket exit");
+    Check((await fixture.Acquire("POCKET", ["R", "S"])).Acquired, "pocket vehicle exits after the prior through vehicle clears");
+    await fixture.Manager.ReleaseStepExceptResourcesAsync("POCKET", ["S"], "junction available", default);
+    await fixture.Manager.ReleaseTaskAsync("LATE", default);
+    await fixture.Db.Updateable<DispatchTaskEntity>().SetColumns(task => task.Stage == (int)DispatchTaskStage.Cancelled)
+        .Where(task => task.TaskId == "LATE").ExecuteCommandAsync();
+    await fixture.Observe("POCKET", 90, resources: ["R", "S"], source: pocket);
+    Check((await fixture.Acquire("POCKET", ["R", "S"])).Acquired, "pocket exit proceeds immediately without a competing waiter");
+}
+
+using (var fixture = await Fixture.Create())
+{
     await fixture.Call("BUSINESS", 50, -5);
     await fixture.Observe("BUSINESS", 55, true);
     await fixture.Ordinary("CHARGING");
@@ -332,7 +364,7 @@ sealed class Fixture : IDisposable
     {
         var fixture = new Fixture();
         fixture.Db = DatabaseFactory.Create(new() { DatabasePath = Path.Combine(Path.GetTempPath(), "agv-queue-" + Guid.NewGuid().ToString("N"), "fixture.db") });
-        fixture._catalog = new([new("R", TrafficResourceType.NarrowAisle, capacity), new("S", TrafficResourceType.NarrowAisle),
+        fixture._catalog = new([new("R", TrafficResourceType.Intersection, capacity), new("S", TrafficResourceType.NarrowAisle),
             ..(windowResources ?? []).Select(id => new TrafficResourceDefinition(id, TrafficResourceType.NarrowAisle))]);
         await new DatabaseInitializer(fixture.Db, fixture._catalog).InitializeAsync(default);
         fixture.Restart(); return fixture;
@@ -345,8 +377,8 @@ sealed class Fixture : IDisposable
         await Db.Insertable(new DispatchTaskStepEntity { StepId = id, TaskId = id, Sequence = 1, StepType = 0, Status = 10,
             CreatedAt = Clock.Now.LocalDateTime, UpdatedAt = Clock.Now.LocalDateTime }).ExecuteCommandAsync();
     }
-    public Task Observe(string id, double priority, bool waiting = false, string map = "M", string[]? resources = null) =>
-        Manager.RecordRouteAsync(new(id, id, "V-" + id, "A", "B", [], resources ?? ["R"], waiting, "fixture")
+    public Task Observe(string id, double priority, bool waiting = false, string map = "M", string[]? resources = null, string source = "A") =>
+        Manager.RecordRouteAsync(new(id, id, "V-" + id, source, "B", [], resources ?? ["R"], waiting, "fixture")
             { MapId = map, MapVersionId = "V", QueuePriority = priority }, default);
     public Task Ordinary(string id, bool waiting = false) =>
         Manager.RecordRouteAsync(new(id, id, "V-" + id, "A", "B", [], ["R"], waiting, "ordinary system fixture")

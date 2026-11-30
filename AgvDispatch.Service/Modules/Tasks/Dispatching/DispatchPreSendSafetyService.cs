@@ -65,13 +65,13 @@ public sealed class DispatchPreSendSafetyService(
             return await CheckCoreAsync(step, payload.Path, activeMap.Current, preparing: false,
                 recovering: command.AttemptCount > 0, ct,
                 payload.WindowIndex > 0, payload.PreviousVendorTaskId,
-                businessSource, businessDestination);
+                businessSource, businessDestination, payload.AppendWhileMoving);
         }, ct);
 
     private async Task<string?> CheckCoreAsync(DispatchTaskStepWorkItem step, IReadOnlyList<string> path,
         ActiveMapRuntimeSnapshot? expectedMap, bool preparing, bool recovering, CancellationToken ct,
         bool continuationWindow = false, string? continuationFromVendorTaskId = null,
-        string? businessSource = null, string? businessDestination = null)
+        string? businessSource = null, string? businessDestination = null, bool appendWhileMoving = false)
     {
         if (path.Count < 2 || path.Any(string.IsNullOrWhiteSpace) || string.IsNullOrWhiteSpace(step.VehicleId))
             return "运输路径或指定车辆不完整。";
@@ -137,7 +137,7 @@ public sealed class DispatchPreSendSafetyService(
         // a second physical send when acceptance remains uncertain.
         if (!recovering)
         {
-            if (await CheckVehicleAsync(step.VehicleId!, path[0], newPickup, ct) is { } vehicleError)
+            if (await CheckVehicleAsync(step.VehicleId!, path[0], newPickup, ct, appendWhileMoving) is { } vehicleError)
                 return vehicleError;
             if (await CheckForwardClearanceAsync(step, path, ct) is { } forwardError) return forwardError;
             if (await CheckPlcAsync(step, preparing, continuationWindow, ct) is { } plcError) return plcError;
@@ -215,7 +215,8 @@ public sealed class DispatchPreSendSafetyService(
     private static bool SameSite(MapDefinition? map, string? recorded, string? current) =>
         MapRouteSiteMapper.IsSameNode(map, recorded, current);
 
-    private async Task<string?> CheckVehicleAsync(string vehicleId, string source, bool newBusiness, CancellationToken ct)
+    private async Task<string?> CheckVehicleAsync(string vehicleId, string source, bool newBusiness, CancellationToken ct,
+        bool appendWhileMoving)
     {
         var vehicle = (await agvGateway.GetVehiclesAsync(ct)).SingleOrDefault(v => v.VehicleId == vehicleId);
         if (vehicle is null || !vehicleStates.TryGet(vehicleId, out var robot))
@@ -223,11 +224,12 @@ public sealed class DispatchPreSendSafetyService(
         var now = AgvDispatch.Application.Runtime.BusinessClock.Provider.GetUtcNow();
         var minimum = newBusiness ? (decimal)(optimization?.Options.MinimumBatteryPercent ?? 20) : (decimal?)null;
         if (VehicleReadiness.Check(robot, vehicle, now, TimeSpan.FromSeconds(mapOptions.PositionStaleSeconds),
-                dispatch.IdleOperatingStates, minimum, rejectCharging: true) is { } readiness)
+                appendWhileMoving ? null : dispatch.IdleOperatingStates, minimum, rejectCharging: true,
+                allowActiveTransport: appendWhileMoving) is { } readiness)
             return readiness;
         var definition = activeMap.Current?.Definition;
-        if (!SameSite(definition, vehicle.CurrentStation, source) ||
-            !SameSite(definition, robot.CurrentStation, source))
+        if (!appendWhileMoving && (!SameSite(definition, vehicle.CurrentStation, source) ||
+            !SameSite(definition, robot.CurrentStation, source)))
             return "车辆实际起点与待发送路径不一致。";
         var position = AgvMapPositionAnalyzer.Analyze(robot.X, robot.Y, robot.LocalizationConfidence,
             robot.LastSuccessfulPollAt, activeMap.Current?.Definition, now, TimeSpan.FromSeconds(mapOptions.PositionStaleSeconds),

@@ -66,7 +66,8 @@ public sealed class AgvCommandOutboxRepository
         IReadOnlyList<AgvTransportRouteWindow> windows,
         string? previousVendorTaskId,
         AgvTransportAction? action,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool appendWhileMoving = false)
     {
         await using var databaseLease =
             await DatabaseTransactionGate.EnterAsync(_database, cancellationToken);
@@ -77,6 +78,9 @@ public sealed class AgvCommandOutboxRepository
         ArgumentException.ThrowIfNullOrWhiteSpace(fullDestination);
         ArgumentNullException.ThrowIfNull(window);
         var path = window.Path;
+        if (appendWhileMoving && (window.Index < 1 || string.IsNullOrWhiteSpace(previousVendorTaskId) ||
+            windows.ElementAtOrDefault(window.Index - 1)?.Destination != window.Source))
+            throw new ArgumentException("行驶中追加需要同车前序窗口且起终点连续。", nameof(window));
         if (path.Count < 2 || path.Any(string.IsNullOrWhiteSpace))
         {
             throw new ArgumentException("AGV路径至少需要两个有效站点。", nameof(path));
@@ -200,6 +204,7 @@ public sealed class AgvCommandOutboxRepository
                 WindowIndex = window.Index,
                 WindowCount = Math.Max(windows.Count, window.Index + 1),
                 PreviousVendorTaskId = previousVendorTaskId,
+                AppendWhileMoving = appendWhileMoving,
                 FinalAction = action,
                 Windows = windows
             };

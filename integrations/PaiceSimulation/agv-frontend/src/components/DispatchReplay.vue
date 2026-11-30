@@ -23,7 +23,19 @@ interface ReplayVehicle extends Point {
   blockedByVehicle?: string;
   paused?: boolean;
   taskId?: string | null;
+  layBy?: {
+    pocketId: string;
+    state: "entering" | "stopped" | "waiting" | "granted" | "exiting";
+    junctionId: string;
+    junctionHolders: string[] | null;
+    waitingResources: string[];
+    windowNumber?: number | null;
+  };
 }
+const layByStates = {
+  entering: "进位", stopped: "停稳", waiting: "等待出位",
+  granted: "已取得出位路口", exiting: "正在出位",
+};
 interface ReplayTask {
   taskId: string;
   stationId?: string;
@@ -123,8 +135,10 @@ const recentVehicleEvents = computed(() => {
   const targetTime = frame.value?.time;
   const vehicle = selectedVehicle.value;
   if (targetTime === undefined || !vehicle) return [];
+  const junction = selectedCard.value?.car.layBy?.junctionId;
   return events.value
-    .filter(event => event.time <= targetTime && (event.vehicleId === vehicle || event.holderVehicleIds?.includes(vehicle)))
+    .filter(event => event.time <= targetTime && (event.vehicleId === vehicle || event.holderVehicleIds?.includes(vehicle)) &&
+      (!junction || event.resourceIds?.includes(junction)))
     .slice(-4)
     .reverse();
 });
@@ -546,7 +560,7 @@ async function exportVideo() {
             </button>
             <p v-if="!vehicleCards.length" class="board-empty">当前采样没有车辆反馈。</p>
           </div>
-          <section v-if="selectedCard" class="vehicle-focus">
+          <section v-if="selectedCard" class="vehicle-focus" :class="{ 'has-layby': selectedCard.car.layBy }">
             <header><span>{{ selectedCard.car.vehicleId }}</span><em>{{ selectedCard.state.label }}</em></header>
             <dl>
               <div><dt>当前位置</dt><dd>{{ selectedCard.car.site || "未返回" }}</dd></div>
@@ -554,6 +568,23 @@ async function exportVideo() {
               <div><dt>当前任务</dt><dd>{{ shortTaskId(selectedCard.task?.taskId) }}</dd></div>
               <div><dt>电量</dt><dd>{{ batteryLabel(selectedCard.car) }}</dd></div>
               <div><dt>载荷状态</dt><dd>{{ selectedCard.car.loaded == null ? "未记录" : selectedCard.car.loaded ? "载箱" : "空载" }}</dd></div>
+              <template v-if="selectedCard.car.layBy">
+                <div class="layby-detail">
+                  <dt>旁停位</dt>
+                  <dd>{{ layByStates[selectedCard.car.layBy.state] }} · {{ selectedCard.car.layBy.pocketId }}</dd>
+                </div>
+                <div class="layby-detail">
+                  <dt>主道路权</dt>
+                  <dd>{{ selectedCard.car.layBy.junctionId }} · {{ selectedCard.car.layBy.junctionHolders === null
+                    ? "无租约采样" : selectedCard.car.layBy.junctionHolders.join("、") || "采样时空闲" }}</dd>
+                </div>
+                <div v-if="selectedCard.car.layBy.windowNumber != null">
+                  <dt>最近导航窗口</dt><dd>{{ selectedCard.car.layBy.windowNumber }}</dd>
+                </div>
+                <div v-if="selectedCard.car.layBy.waitingResources.length" class="layby-detail">
+                  <dt>等待申请资源</dt><dd>{{ selectedCard.car.layBy.waitingResources.join("、") }}</dd>
+                </div>
+              </template>
             </dl>
             <ol v-if="recentVehicleEvents.length" class="focus-events">
               <li v-for="event in recentVehicleEvents" :key="event.time + event.kind + event.title">
@@ -784,6 +815,8 @@ async function exportVideo() {
 .vehicle-focus dl div { min-width:0; }
 .vehicle-focus dt { color:#7896a7; font-size:8px; }
 .vehicle-focus dd { overflow:hidden; margin:2px 0 0; color:#e4f5fa; font-size:10px; font-weight:700; text-overflow:ellipsis; white-space:nowrap; }
+.vehicle-focus .layby-detail { grid-column:1 / -1; }
+.vehicle-focus .layby-detail dd { overflow-wrap:anywhere; white-space:normal; }
 .focus-events { display:grid; gap:4px; margin:10px 0 0; padding:8px 0 0; list-style:none; border-top:1px solid rgb(255 255 255 / 10%); }
 .focus-events li { display:grid; grid-template-columns:44px minmax(0,1fr); gap:6px; color:#a8c3d0; font-size:9px; }
 .focus-events time { color:#68cbd4; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
@@ -822,7 +855,7 @@ async function exportVideo() {
   .speed-controls { grid-column:1 / -1; justify-content:flex-end; }
   .replay-workspace { grid-template-columns:1fr; }
   .vehicle-stack { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .vehicle-focus { display:none; }
+  .vehicle-focus:not(.has-layby) { display:none; }
   .task-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 @media (max-width:760px) {

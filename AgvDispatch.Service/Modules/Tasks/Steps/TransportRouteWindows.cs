@@ -331,7 +331,7 @@ public static class TransportRouteWindows
     /// a stop the planner had already chosen, so no new stop is invented. Returns the input list unchanged
     /// when nothing can be merged; otherwise the re-indexed list and the number of windows absorbed.
     /// </summary>
-    public static (IReadOnlyList<AgvTransportRouteWindow> Windows, int Absorbed, int PocketsSkipped) MergeAhead(
+    public static (IReadOnlyList<AgvTransportRouteWindow> Windows, int Absorbed, int PocketsSkipped, string? BlockedBy) MergeAhead(
         IReadOnlyList<AgvTransportRouteWindow> windows, int nextIndex, int maximumEdges,
         Func<string, MapNode?> findNode, IReadOnlyDictionary<string, MapEdge> edges,
         Func<AgvTransportRouteWindow, bool> canTake)
@@ -340,10 +340,11 @@ public static class TransportRouteWindows
         ArgumentNullException.ThrowIfNull(findNode);
         ArgumentNullException.ThrowIfNull(edges);
         ArgumentNullException.ThrowIfNull(canTake);
-        if (maximumEdges <= 0 || nextIndex < 0 || nextIndex >= windows.Count - 1) return (windows, 0, 0);
+        if (maximumEdges <= 0 || nextIndex < 0 || nextIndex >= windows.Count - 1) return (windows, 0, 0, null);
         var merged = windows[nextIndex];
         var absorbed = 0;
         var pockets = 0;
+        string? blockedBy = null;
         for (var j = nextIndex + 1; j < windows.Count && !merged.Final; j++)
         {
             var following = windows[j];
@@ -361,7 +362,12 @@ public static class TransportRouteWindows
                 path = [.. merged.Path, .. following.Path.Skip(1)];
                 edgeIds = [.. merged.EdgeIds, .. following.EdgeIds];
             }
-            if (edgeIds.Count > maximumEdges || path.Count != edgeIds.Count + 1) break;
+            if (edgeIds.Count > maximumEdges)
+            {
+                blockedBy = "超过窗口段数上限";
+                break;
+            }
+            if (path.Count != edgeIds.Count + 1) break;
             var nodes = new MapNode[path.Count];
             var known = true;
             for (var i = 0; i < path.Count; i++)
@@ -378,21 +384,64 @@ public static class TransportRouteWindows
                 ResourceIds = Resources(nodes, edgeIds, edges),
                 Final = following.Final
             };
-            if (!canTake(candidate)) break;
+            if (!canTake(candidate))
+            {
+                blockedBy = "后续路权或车辆净空不满足";
+                break;
+            }
             merged = candidate;
             absorbed++;
             if (pocket) pockets++;
         }
-        if (absorbed == 0) return (windows, 0, 0);
+        if (absorbed == 0) return (windows, 0, 0, blockedBy);
         var result = windows.Take(nextIndex).Append(merged).Concat(windows.Skip(nextIndex + 1 + absorbed))
             .Select((window, index) => window with { Index = index }).ToArray();
-        return (result, absorbed, pockets);
+        return (result, absorbed, pockets, blockedBy);
+    }
+
+    internal static bool IsLayByStop(string site) =>
+        site.StartsWith("SIM-ROAD-HOLD-", StringComparison.OrdinalIgnoreCase);
+
+    internal static async Task<(IReadOnlyList<AgvTransportRouteWindow> Windows, string? Reason)> MergeFirstLayByAsync(
+        IReadOnlyList<AgvTransportRouteWindow> windows, ActiveMapRuntimeSnapshot? map, DispatchTaskStepOptions options,
+        IRoutePlanner planner, ITrafficResourceManager traffic, string taskId, string vehicleId, CancellationToken ct)
+    {
+        if (map is null || windows.Count < 2 || !IsLayByJunction(windows[0], windows[1], map.Graph.FindRouteNode) ||
+            options.RollingWindowMergeMaximumEdges <= 0)
+            return (windows, null);
+
+        var first = windows[0];
+        var occupied = planner.GetVehicleOccupiedEdgeIds(map.Definition, first.Source, vehicleId);
+        if (occupied is null) return (windows, "旁停位首窗保留：没有车辆实体占用快照。");
+        var unavailable = await traffic.GetUnavailableResourceIdsAsync(taskId, ct);
+        var contested = string.Equals(options.RollingWindowMergeMode, RollingWindowMergeModes.Uncontended, StringComparison.OrdinalIgnoreCase)
+            ? await traffic.GetOthersRemainingRouteResourceIdsAsync(taskId, ct)
+            : null;
+        var baseResources = first.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        string? rejection = null;
+        var limit = options.RollingWindowHardMaximumEdges > 0
+            ? Math.Min(options.RollingWindowMergeMaximumEdges, options.RollingWindowHardMaximumEdges)
+            : options.RollingWindowMergeMaximumEdges;
+        var merge = MergeAhead(windows, 0, limit, map.Graph.FindRouteNode, map.Graph.Edges, candidate =>
+        {
+            var blocked = candidate.ResourceIds.FirstOrDefault(unavailable.Contains);
+            var bodyEdge = candidate.EdgeIds.FirstOrDefault(occupied.Contains);
+            var contention = contested is null ? null :
+                candidate.ResourceIds.FirstOrDefault(id => !baseResources.Contains(id) && contested.Contains(id));
+            rejection = blocked is not null ? $"资源 {blocked} 不可用" :
+                bodyEdge is not null ? $"路段 {bodyEdge} 有车辆实体占用" :
+                contention is not null ? $"资源 {contention} 与另一车辆剩余路线竞争" : null;
+            return rejection is null;
+        });
+        return merge.PocketsSkipped > 0
+            ? (merge.Windows, $"首窗合并，跳过 {merge.PocketsSkipped} 个旁停位，仍须通过实际路权仲裁。")
+            : (windows, $"旁停位首窗保留：{rejection ?? merge.BlockedBy ?? "路径不能连续拼接"}。");
     }
 
     private static bool IsLayByJunction(AgvTransportRouteWindow first, AgvTransportRouteWindow second,
         Func<string, MapNode?> findNode) =>
         first.Path.Count >= 2 && second.Path.Count >= 3 &&
-        first.Destination.StartsWith("SIM-ROAD-HOLD-", StringComparison.OrdinalIgnoreCase) &&
+        IsLayByStop(first.Destination) &&
         string.Equals(first.Path[^2], second.Path[1], StringComparison.OrdinalIgnoreCase) &&
         findNode(first.Destination) is { AllowTransitThrough: false };
 

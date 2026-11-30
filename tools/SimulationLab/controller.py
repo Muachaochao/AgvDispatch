@@ -21,7 +21,8 @@ import uuid
 from datetime import datetime, timezone
 import simulation_clock
 
-WORKSPACE = Path(__file__).resolve().parents[2]
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+WORKSPACE = Path(os.environ.get('AGV_SIMULATION_WORKSPACE', SOURCE_ROOT)).resolve()
 STATION_IDS = ('CNC-001', 'CNC-002')
 VEHICLE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')
 TASK_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
@@ -162,12 +163,14 @@ def overlapping_edges(edges):
     return result
 
 
-def configuration_fingerprint(configuration, simulation_rate, release, selection_timeout=None):
+def configuration_fingerprint(configuration, simulation_rate, release, selection_timeout=None, moving_append=False):
     """Identity of what an instance would run: validated configuration + rate + program release."""
     body = dict(configuration=configuration, simulationRate=float(simulation_rate),
                 release=(release or {}).get('metadata'))
     if selection_timeout is not None:
         body['selectAgvTimeoutSeconds'] = selection_timeout
+    if moving_append:
+        body['appendRollingWindowWhileMoving'] = True
     return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')).hexdigest()
 
 
@@ -793,7 +796,7 @@ class Runtime:
 
     def bootstrap(self):
         if not (self.root / 'map-operation-results.json').exists():
-            process = self.launch('map-import', [sys.executable, str(WORKSPACE / 'tools/WebSingleVehicleLab/configure_map.py'), '--root', str(self.root)], WORKSPACE)
+            process = self.launch('map-import', [sys.executable, str(SOURCE_ROOT / 'tools/WebSingleVehicleLab/configure_map.py'), '--root', str(self.root)], WORKSPACE)
             self.wait('导入地图超时', lambda: process.poll() is not None)
             self.children.pop('map-import')
             if process.returncode:
@@ -913,7 +916,7 @@ class Runtime:
                 stale.unlink()
         self.lab['runtimeInitialSites'] = sites
         write(self.root / 'lab.json', self.lab)
-        self.launch('twin', [sys.executable, str(WORKSPACE / 'tools/WebTwoVehicleLab/multi_twin.py'), str(self.root)], self.root)
+        self.launch('twin', [sys.executable, str(SOURCE_ROOT / 'tools/WebTwoVehicleLab/multi_twin.py'), str(self.root)], self.root)
         self.wait('现场快照起点虚拟设备启动超时', lambda: self.device(), 15)
         self.wait('现场快照起点车辆观测未就绪', self.devices_ready)
 
@@ -1575,7 +1578,8 @@ class Runtime:
             source, lab, settings, web, _ = validate_root(self.template_root)
             from runtime_release import current_release, verify_release
             release = current_release(WORKSPACE)
-            fingerprint = configuration_fingerprint(configuration, simulation_rate, release, selection_timeout)
+            moving_append = os.environ.get('AGV_SIMULATION_APPEND_ROLLING_WINDOW') == '1'
+            fingerprint = configuration_fingerprint(configuration, simulation_rate, release, selection_timeout, moving_append)
             if self._reusable_instance(fingerprint):
                 # Same scheme, same rate, same program and never started: keep the instance instead of
                 # creating yet another directory (repeated 应用配置 no longer changes the instance).
@@ -1681,7 +1685,8 @@ class Runtime:
             # simulation ceiling is 40: high enough to keep the legitimate route,
             # still far below the 75-81 edge whole-route windows R17 exists to stop.
             settings['DispatchTaskSteps'] = dict(settings.get('DispatchTaskSteps') or {},
-                                                  RollingWindowHardMaximumEdges=40)
+                                                  RollingWindowHardMaximumEdges=40,
+                                                  SimulationAppendRollingWindowWhileMoving=moving_append)
             if selection_timeout is not None:
                 steps = settings['DispatchTaskSteps']
                 default_timeout = steps.get('SelectAgvTimeoutSeconds', 300)
@@ -1851,7 +1856,7 @@ class Runtime:
         try:
             current['status'] = 'running'
             multi = self.lab.get('twoVehicleSimulation') or self.lab.get('multiVehicleSimulation')
-            self.launch('twin', [sys.executable, str(WORKSPACE / ('tools/WebTwoVehicleLab/multi_twin.py' if multi else 'tools/WebSingleVehicleLab/device_twin.py')), str(self.root)], self.root)
+            self.launch('twin', [sys.executable, str(SOURCE_ROOT / ('tools/WebTwoVehicleLab/multi_twin.py' if multi else 'tools/WebSingleVehicleLab/device_twin.py')), str(self.root)], self.root)
             self.wait('虚拟设备启动超时', lambda: self.device(), 15)
             current['status'] = 'passed'
             current = self.startup_checks[1]; current['status'] = 'running'

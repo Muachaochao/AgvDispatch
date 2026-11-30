@@ -201,6 +201,8 @@ var extended = map with { Nodes = map.Nodes
             [new(14,-1),new(16,-1),new(16,1),new(14,1)]))
         .Append(new TrafficResourceDefinition("STOP-CLEAR",TrafficResourceType.Intersection,1,
             [new(6,-1),new(8,-1),new(8,1),new(6,1)]))
+        .Append(new TrafficResourceDefinition("NEAR-JUNCTION", TrafficResourceType.Intersection, 1,
+            [new(10.6, -1), new(11, -1), new(11, 1), new(10.6, 1)]))
         .ToArray() };
 runtime.Replace(new("MAP","V1",extended,DateTimeOffset.UtcNow));
 var currentWindow=new AgvTransportRouteWindow(0,"A","C",["A","B","C"],["AB","BC"],
@@ -224,7 +226,8 @@ windowDb.Insertable(new TaskWaitingBayEntity{TaskId="TASK",StepId="STEP",Vehicle
 windowDb.Ado.ExecuteCommand("UPDATE traffic_resource_lease SET AcquiredAt = '2026-11-22 03:55:25.270' WHERE LeaseId = 'BOUNDARY-CORRIDOR'");
 windowDb.Insertable(new TrafficResourceLeaseEntity{LeaseId="OTHER-NEXT",ResourceId="NEXT",TaskId="OTHER",OwnerStepId="OTHER-STEP",VehicleId="OTHER-CAR",MapId="MAP",MapVersionId="V1",AcquiredAt=DateTime.Now,RenewedAt=DateTime.Now,ExpiresAt=DateTime.Now.AddMinutes(2)}).ExecuteCommand();
 var windowManager=new TrafficResourceManager(windowDb,new TrafficResourceCatalog(extended.Resources),new(TimeSpan.FromMinutes(2)));
-var windowService=new CompletedTransportRouteReleaseService(windowDb,runtime,vehicles,provider,options,new MapOptions{MinimumLocalizationConfidence=.5},new TrafficSegmentReleasePolicy{Enabled=true},windowManager);
+using var releaseWakeup = new DispatchTrafficWakeup();
+var windowService=new CompletedTransportRouteReleaseService(windowDb,runtime,vehicles,provider,options,new MapOptions{MinimumLocalizationConfidence=.5},new TrafficSegmentReleasePolicy{Enabled=true},windowManager, trafficWakeup: releaseWakeup);
 void Refresh(double speed=0,double offset=0)=>vehicles.Snapshot=vehicle with {X=10+offset,LastSuccessfulPollAt=DateTimeOffset.UtcNow,UpdatedAt=DateTimeOffset.UtcNow,VelocityX=speed,VelocityY=0,AngularVelocity=0};
 AgvTransportTaskStatus Terminal(AgvTransportTaskState state=AgvTransportTaskState.Completed,string id="STEP")=>new(id,"TASK",state,"AGV",DateTimeOffset.UtcNow);
 Refresh();
@@ -235,13 +238,38 @@ Check((await windowService.ReleaseWindowAsync("TASK","STEP",Terminal(),default))
 Refresh(offset:1);
 Check((await windowService.ReleaseWindowAsync("TASK","STEP",Terminal(),default)).ReleasedCount==0,"坐标未到安全站点时不释放，不能冒用最近站点");
 Refresh();
+vehicles.Snapshot = vehicles.Snapshot with { LastSuccessfulPollAt = DateTimeOffset.UtcNow.AddMinutes(-1) };
+Check((await windowService.ReleaseWindowAsync("TASK", "STEP", Terminal(), default)).ReleasedCount == 0,
+    "定位反馈过期时保留全部已有路权");
+Check(!await releaseWakeup.WaitAsync(0, default), "几何释放未通过时不唤醒等待队列");
+var emptyOnly = new CompletedTransportRouteReleaseService(windowDb, runtime, vehicles,
+    new BodyProvider(new("EMPTY-ONLY", "AGV", "LocalCartesian", .3, true, false)), options,
+    new MapOptions { MinimumLocalizationConfidence = .5 }, new TrafficSegmentReleasePolicy { Enabled = true }, windowManager);
+Refresh();
+Check((await emptyOnly.ReleaseWindowAsync("TASK", "STEP", Terminal(), default)).ReleasedCount == 0,
+    "即使空车外形可以清出，没有核定最大载荷包络仍禁止早释放");
+windowDb.Insertable(new TrafficResourceLeaseEntity
+{
+    LeaseId = "LOADED-BOUNDARY", ResourceId = "NEAR-JUNCTION", TaskId = "TASK", OwnerStepId = "STEP",
+    VehicleId = "AGV", MapId = "MAP", MapVersionId = "V1", AcquiredAt = batchAcquiredAt,
+    RenewedAt = DateTime.Now, ExpiresAt = DateTime.Now.AddMinutes(2)
+}).ExecuteCommand();
+Refresh();
 var boundaryReleased=await windowService.ReleaseWindowAsync("TASK","STEP",Terminal(),default);
 Check(boundaryReleased.ReleasedCount==4,"下一窗口被占用时，先按完整包络释放已通过的旧路段、路口、复用走廊及已明确离开的当前停点多边形资源");
+Check(await releaseWakeup.WaitAsync(0, default) && await releaseWakeup.WaitForFollowupAsync(0, default),
+    "路权释放提交后同时唤醒派车和后续运输队列");
 Check(windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l=>l.ResourceId=="FINAL")&&windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l=>l.LeaseId=="OTHER-NEXT")&&windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l=>l.ResourceId=="AUTO-CORRIDOR-SYNTHETIC"),"保留当前停点、他车下一窗口和无几何依据的未知走廊，未删他车路权");
 Check(!windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l=>l.LeaseId=="BOUNDARY-NEXT-CLEAR"),"下一窗口复用但车体已完全离开的旧资源也先释放，避免先占后等");
 Check(windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l=>l.LeaseId=="BOUNDARY-BAY"),"中途停稳时保留已为原任务预订的下游倒料候车位");
 Check(windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l=>l.LeaseId=="BOUNDARY-STOP-KEEP"),"当前停点无几何依据的资源继续保留，不按站点列表笼统阻塞相邻有边界资源");
 Check(!windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l=>l.LeaseId=="BOUNDARY-STOP-CLEAR"),"当前停点列出的有边界资源只有在完整车体包络已离开时才释放");
+Check(windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l => l.LeaseId == "LOADED-BOUNDARY"),
+    "停稳且定位有效时，最大载荷包络仍压线则继续保留路口");
+Refresh(offset: -.25);
+Check((await windowService.ReleaseWindowAsync("TASK", "STEP", Terminal(), default)).ReleasedCount == 1 &&
+    !windowDb.Queryable<TrafficResourceLeaseEntity>().Any(l => l.LeaseId == "LOADED-BOUNDARY"),
+    "完整载荷包络清出后释放被保留的路口");
 Check((await windowManager.TryAcquireAsync("OTHER-STEP","OTHER","OTHER-CAR",["CORRIDOR"],default)).Acquired,"返箱车可取得前车真正释放的路权，不再被已走过路段挡住");
 Check(windowDb.Queryable<DispatchTaskStepEntity>().Single(s=>s.StepId=="STEP").Status==(int)DispatchTaskStepStatus.Executing&&windowDb.Queryable<AgvCommandOutboxEntity>().Count()==1,"只释放前序资源，不完成业务步骤、不伪造PLC、不提前发送下一窗口");
 var identityAcquiredAt=DateTime.Now.AddMinutes(-1);

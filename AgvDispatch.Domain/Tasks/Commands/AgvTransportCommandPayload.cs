@@ -16,6 +16,7 @@ public sealed record AgvTransportCommandPayload(
     public int WindowIndex { get; init; }
     public int WindowCount { get; init; } = 1;
     public string? PreviousVendorTaskId { get; init; }
+    public bool AppendWhileMoving { get; init; }
     public AgvTransportAction? FinalAction { get; init; }
     public IReadOnlyList<AgvTransportRouteWindow> Windows { get; init; } = [];
 }

@@ -395,9 +395,13 @@ public sealed partial class DispatchTaskOrchestrator(
                         continue;
                     }
                 }
-                var reservation = await _trafficLayer.AcquireAsync(new(readyStep.StepId, task.TaskId, vehicle.VehicleId,
+                var grant = await _trafficLayer.AcquireFirstWindowAsync(new(readyStep.StepId, task.TaskId, vehicle.VehicleId,
                     firstWindow.Source, firstWindow.Destination, firstWindow.EdgeIds, firstWindow.ResourceIds,
-                    false, "规划完成，仅申请到取货站的首个安全路权窗口。") { MapId = planningMap?.MapId, MapVersionId = planningMap?.VersionId }, cancellationToken);
+                    false, "规划完成，仅申请到取货站的首个安全路权窗口。") { MapId = planningMap?.MapId, MapVersionId = planningMap?.VersionId },
+                    windows, planningMap, _stepOptions, routePlanner, cancellationToken);
+                var reservation = grant.Reservation;
+                windows = grant.Windows;
+                firstWindow = windows[0];
                 if (!reservation.Acquired)
                 {
                     logger.LogDebug(
@@ -648,6 +652,14 @@ public sealed partial class DispatchTaskOrchestrator(
                     status.VendorTaskId == task.VendorTaskId && status.VehicleId == task.VehicleId)
                     await PreviewTransportContinuationAsync(task, cancellationToken);
 
+                if (_stepOptions.SimulationAppendRollingWindowWhileMoving &&
+                    string.Equals(agvOptions?.TaskMapPreflightMode, "SimulationLocal", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(agvOptions?.NavigationCommandMode, "SpecifiedPath", StringComparison.OrdinalIgnoreCase) &&
+                    preSendSafety is not null && task.Stage == DispatchTaskStage.GoingToPickup &&
+                    status.State == AgvTransportTaskState.GoingToDestination &&
+                    status.VendorTaskId == task.VendorTaskId && status.VehicleId == task.VehicleId)
+                    await TryPrepareMovingWindowAsync(task, cancellationToken);
+
                 if (status.State == AgvTransportTaskState.Completed)
                 {
                     // 1110 and the safety telemetry are separate observations. A cached
@@ -814,6 +826,54 @@ public sealed partial class DispatchTaskOrchestrator(
         command is null ? null : System.Text.Json.JsonSerializer.Deserialize<AgvTransportCommandPayload>(
             command.PayloadJson, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
 
+    private async Task TryPrepareMovingWindowAsync(DispatchTaskWorkItem task, CancellationToken ct)
+    {
+        if (!executionGate.CanStartNewWork || activeMap.Current is not { } map ||
+            task.VehicleId is not { } vehicleId || task.VendorTaskId is not { } vendorId ||
+            !agvStates.TryGet(vehicleId, out var robot) ||
+            VehicleReadiness.Check(robot, null, _clock.GetUtcNow(), TimeSpan.FromSeconds(mapOptions.PositionStaleSeconds),
+                rejectCharging: true, allowActiveTransport: true) is not null ||
+            await outbox.GetOpenTransportCommandAsync(task.TaskId, ct) is not null)
+            return;
+        var command = await outbox.GetTransportCommandByVendorAsync(task.TaskId, vendorId, ct);
+        if (command is not { Status: AgvCommandStatus.Sent } ||
+            ReadTransportPayload(command) is not { } payload || payload.Path.Count is < 2 or > 2048 ||
+            payload.Action is not null || payload.WindowIndex < 0 ||
+            payload.WindowIndex >= payload.Windows.Count - 1 || TransportRouteWindows.IsLayByStop(payload.Destination))
+            return;
+        var ids = AgvTransportSegmentIds.For(vendorId, payload.Path.Count);
+        var active = robot.Tasks.Where(segment => segment.Status is 1 or 2 or 3).ToArray();
+        if (!active.Any(segment => segment.Status == 2) ||
+            active.Any(segment => segment.Status == 3 || !ids.Contains(segment.TaskId, StringComparer.Ordinal)))
+            return;
+        var nextIndex = payload.WindowIndex + 1;
+        var windows = KeepIssuedWindows(payload, TransportRouteWindows.NormalizeResources(payload.Windows, map), nextIndex);
+        var next = windows[nextIndex];
+        if (payload.Destination != next.Source || next.EdgeIds.Count == 0 ||
+            next.EdgeIds.Count > (_stepOptions.RollingWindowHardMaximumEdges > 0
+                ? _stepOptions.RollingWindowHardMaximumEdges : _stepOptions.RollingWindowMaximumEdges) ||
+            routePlanner.GetVehicleOccupiedEdgeIds(map.Definition, next.Source, vehicleId).Overlaps(next.EdgeIds) ||
+            next.ResourceIds.Any((await trafficResources.GetUnavailableResourceIdsAsync(task.TaskId, ct)).Contains))
+            return;
+
+        var heldBefore = await trafficResources.GetStepHeldResourceIdsAsync(task.TaskId, command.StepId, ct);
+        if (heldBefore is null || !ReferenceEquals(map, activeMap.Current)) return;
+        var observation = new TrafficRouteObservation(command.StepId, task.TaskId, vehicleId, next.Source,
+            next.Destination, next.EdgeIds, next.ResourceIds, false, "车辆行驶中尝试申请连续的下一路权窗口。")
+            { MapId = map.MapId, MapVersionId = map.VersionId };
+        if (!(await _trafficLayer.AcquireAsync(observation, ct)).Acquired) return;
+        if (await outbox.TryPrepareTransportWindowAsync(task.TaskId, command.StepId, vehicleId,
+                windows[0].Source, windows[^1].Destination, next, windows, vendorId,
+                payload.FinalAction, ct, appendWhileMoving: true))
+        {
+            logger.LogInformation("行驶中追加窗口已取得路权并写入Outbox。VehicleId={VehicleId}, PreviousVendorTaskId={VendorTaskId}, Window={Window}, From={From}, To={To}",
+                vehicleId, vendorId, nextIndex + 1, next.Source, next.Destination);
+            return;
+        }
+        await trafficResources.ReleaseStepExceptResourcesAsync(command.StepId, heldBefore,
+            "行驶中追加窗口未能持久化，保留原窗口路权。", ct);
+    }
+
     private async Task<TransportWindowAdvanceOutcome> TryAdvanceTransportWindowAsync(DispatchTaskWorkItem task, AgvTransportTaskStatus terminal,
         CancellationToken cancellationToken)
     {
@@ -929,6 +989,8 @@ public sealed partial class DispatchTaskOrchestrator(
         var boundBay = await BoundWaitingBayAsync(task.TaskId, command.StepId, cancellationToken);
         windows = AttachWaitingBay(windows, nextIndex, boundBay);
         next = windows[nextIndex];
+        var layByReason = TransportRouteWindows.IsLayByStop(next.Destination) && boundBay is not null
+            ? "旁停位保留：原任务已绑定倒料候车位。" : null;
         if (_stepOptions.RollingWindowMergeMaximumEdges > 0 && map is not null && boundBay is null &&
             !next.Final && occupiedEdges is not null)
         {
@@ -943,13 +1005,22 @@ public sealed partial class DispatchTaskOrchestrator(
                 var own = next.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var keep = retained ?? [];
                 var currentMap = map;
+                string? rejection = null;
                 var merge = TransportRouteWindows.MergeAhead(windows, nextIndex,
                     Math.Min(_stepOptions.RollingWindowMergeMaximumEdges,
                         _stepOptions.RollingWindowHardMaximumEdges > 0 ? _stepOptions.RollingWindowHardMaximumEdges : int.MaxValue),
                     currentMap.Graph.FindRouteNode, currentMap.Graph.Edges,
-                    candidate => !candidate.ResourceIds.Any(unavailableNow.Contains) &&
-                                 !candidate.EdgeIds.Any(occupiedEdges.Contains) &&
-                                 (contested is null || !candidate.ResourceIds.Any(id => !own.Contains(id) && contested.Contains(id))));
+                    candidate =>
+                    {
+                        var resource = candidate.ResourceIds.FirstOrDefault(unavailableNow.Contains);
+                        var edge = candidate.EdgeIds.FirstOrDefault(occupiedEdges.Contains);
+                        var otherRoute = contested is null ? null :
+                            candidate.ResourceIds.FirstOrDefault(id => !own.Contains(id) && contested.Contains(id));
+                        rejection = resource is not null ? $"资源 {resource} 不可用" :
+                            edge is not null ? $"路段 {edge} 有车辆实体占用" :
+                            otherRoute is not null ? $"资源 {otherRoute} 与另一车辆剩余路线竞争" : null;
+                        return rejection is null;
+                    });
                 if (merge.Absorbed > 0)
                 {
                     windows = merge.Windows;
@@ -965,7 +1036,11 @@ public sealed partial class DispatchTaskOrchestrator(
                         merge.Absorbed, merge.PocketsSkipped, next.Source, next.Destination, next.EdgeIds.Count,
                         task.TaskId, command.StepId, task.VehicleId);
                 }
+                if (TransportRouteWindows.IsLayByStop(next.Destination))
+                    layByReason = $"旁停位保留：{rejection ?? merge.BlockedBy ?? "后续没有可合并的连续窗口"}。";
             }
+            else if (TransportRouteWindows.IsLayByStop(next.Destination))
+                layByReason = "旁停位保留：当前窗口的资源或车体净空不满足合并条件。";
         }
         if (_stepOptions.PartialWindowAcquisition && map is not null &&
             (boundBay is null || task.Stage == DispatchTaskStage.GoingToDumper))
@@ -994,7 +1069,7 @@ public sealed partial class DispatchTaskOrchestrator(
         }
         var observation = new TrafficRouteObservation(command.StepId, task.TaskId, task.VehicleId,
             next.Source, next.Destination, next.EdgeIds, next.ResourceIds, false,
-            "车辆已在安全点停稳，原任务申请下一滚动路权窗口。")
+            layByReason ?? "车辆已在安全点停稳，原任务申请下一滚动路权窗口。")
             { MapId = map?.MapId, MapVersionId = map?.VersionId };
         if (IsPhysicallyBlocked(next))
         {

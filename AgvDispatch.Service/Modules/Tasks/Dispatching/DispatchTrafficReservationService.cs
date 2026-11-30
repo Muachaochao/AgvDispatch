@@ -53,6 +53,26 @@ public sealed class DispatchTrafficReservationService(ITrafficResourceManager re
         return result;
     }
 
+    internal async Task<(TrafficReservationResult Reservation, IReadOnlyList<AgvTransportRouteWindow> Windows)> AcquireFirstWindowAsync(
+        TrafficRouteObservation original, IReadOnlyList<AgvTransportRouteWindow> windows, ActiveMapRuntimeSnapshot? map,
+        DispatchTaskStepOptions options, IRoutePlanner planner, CancellationToken ct)
+    {
+        var choice = await TransportRouteWindows.MergeFirstLayByAsync(windows, map, options, planner, resources,
+            original.TaskId, original.VehicleId, ct);
+        if (!ReferenceEquals(choice.Windows, windows))
+        {
+            var first = choice.Windows[0];
+            var merged = await AcquireAsync(original with
+            {
+                Destination = first.Destination, EdgeIds = first.EdgeIds, ResourceIds = first.ResourceIds,
+                Reason = choice.Reason!
+            }, ct);
+            if (merged.Acquired) return (merged, choice.Windows);
+            choice.Reason = $"旁停位首窗保留：合并窗口未获授，等待资源 {merged.BlockingResourceId}。";
+        }
+        return (await AcquireAsync(original with { Reason = choice.Reason ?? original.Reason }, ct), windows);
+    }
+
     public async Task<TrafficReservationResult> AcquireWaitingBayAsync(TrafficRouteObservation observation,
         TaskWaitingBayBinding binding, ITaskWaitingBayAllocator allocator, CancellationToken ct)
     {
