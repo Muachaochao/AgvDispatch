@@ -225,28 +225,38 @@ public sealed partial class ChargingService : IsolatedBackgroundService, IChargi
                     }
                     if(freeSites.Length>0&&!IsCritical(row.VehicleId)&&!WithdrawalAllowed(row.VehicleId,sessions))
                     {
+                        var blockingPickupForQuota=port.IsBlockingPickupStation(row.VehicleId);
+                        if(blockingPickupForQuota && row.WaitingRoute is null && await TrySendWaitingAsync(row,ct,evacuatingPickup:true))continue;
                         const string message="等待充电调度名额，已暂停接新单。";
-                        if(row.Message!=message)Save(row with {Message=message,UpdatedAt=Now});
+                        var suffix=blockingPickupForQuota && port.LastWaitingPlanFailure(row.VehicleId) is {} clearFail ? $"（{clearFail}）" : "";
+                        if(row.Message!=message+suffix)Save(row with {Message=message+suffix,UpdatedAt=Now});
                         continue;
                     }
+                    var blockingPickup=port.IsBlockingPickupStation(row.VehicleId);
                     var choices=new List<(ChargingSite Site,ChargingRoute Route)>();
                     foreach(var site in freeSites)
                         if(await port.PlanForSessionAsync(row,site,ct) is {} route)choices.Add((site,route));
+                    var executableIds=choices.Select(c=>c.Site.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var occupiedIds=eligible.Where(site=>BayOwner(site) is not null).Select(site=>site.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var estimates=new List<ChargingSiteEstimate>();
                     foreach(var site in eligible)
                     {
+                        if(!executableIds.Contains(site.Id) && !occupiedIds.Contains(site.Id))
+                        {
+                            estimates.Add(new(site.Id,0,null,null));
+                            continue;
+                        }
                         var approach=await port.EstimateApproachAsync(row.VehicleId,site,row.SessionId,ct);
                         estimates.Add(new(site.Id,EstimateBayWait(BayOwner(site)),approach?.TrafficWaitSeconds,approach?.TravelSeconds));
                     }
                     if(!row.SiteEstimates.SequenceEqual(estimates))row=Save(row with {SiteEstimates=estimates.ToArray()});
-                    var earliest=estimates.Where(e=>e.StartInSeconds.HasValue).OrderBy(e=>e.StartInSeconds).FirstOrDefault();
-                    // Only defer an executable route when all executable options have comparable estimates.
-                    var defer=choices.Count>0&&!IsCritical(row.VehicleId)&&earliest is not null&&earliest.StartInSeconds>0 &&
-                        choices.All(c=>estimates.Any(e=>e.SiteId==c.Site.Id && e.StartInSeconds>earliest.StartInSeconds));
+                    var earliestOccupied=estimates.Where(e=>occupiedIds.Contains(e.SiteId) && e.StartInSeconds.HasValue).OrderBy(e=>e.StartInSeconds).FirstOrDefault();
+                    var defer=choices.Count>0&&!IsCritical(row.VehicleId)&&earliestOccupied is not null&&earliestOccupied.StartInSeconds>0 &&
+                        choices.All(c=>estimates.Any(e=>e.SiteId==c.Site.Id && e.StartInSeconds>earliestOccupied.StartInSeconds));
                     if(defer)
                     {
-                        var reason=freeSites.Any(site=>site.Id==earliest!.SiteId)?"等进桩路权":"等空桩";
-                        UpdateWaitingReason(row,$"{reason}：{earliest!.SiteId}预计最早开始充电（约{earliest.StartInSeconds:0}秒）。");
+                        if(blockingPickup && row.WaitingRoute is null && await TrySendWaitingAsync(row,ct,evacuatingPickup:true))continue;
+                        UpdateWaitingReason(row,$"等空桩：{earliestOccupied!.SiteId}预计最早开始充电（约{earliestOccupied.StartInSeconds:0}秒）。");
                         continue;
                     }
                     var reserveReasons=new List<string>();
@@ -268,10 +278,10 @@ public sealed partial class ChargingService : IsolatedBackgroundService, IChargi
                             site.AllowedVehicleIds.Contains(row.VehicleId,StringComparer.OrdinalIgnoreCase)&&
                             sessions.Any(other=>other.HasBayReservation&&other.Site!.ResourceId.Equals(site.ResourceId,StringComparison.OrdinalIgnoreCase))))
                             blockedByCritical=true;
-                        if(eligible.Length>0 && freeSites.Length==0 && row.WaitingRoute is null && options.WaitingSiteIds.Length>0)
+                        if(row.WaitingRoute is null && (blockingPickup || (eligible.Length>0 && freeSites.Length==0 && options.WaitingSiteIds.Length>0)))
                         {
-                            await TrySendWaitingAsync(row,ct);
-                            continue;
+                            if(await TrySendWaitingAsync(row,ct,evacuatingPickup:blockingPickup))continue;
+                            if(!blockingPickup && choices.Count>0)continue;
                         }
                         if(choices.Count==0)
                         {
@@ -282,6 +292,7 @@ public sealed partial class ChargingService : IsolatedBackgroundService, IChargi
                                 .ToArray();
                             var message=(eligible.Length>0&&freeSites.Length==0?"等空桩：":"进桩暂未就绪：")+(reasons.Length==0?"没有允许该车使用的已核定充电位。":string.Join("；",reasons));
                             if(row.WaitingRoute is {} waiting)message=$"已在 {waiting.Path[^1]} 停稳。"+message;
+                            else if(blockingPickup && port.LastWaitingPlanFailure(row.VehicleId) is {} clearFail)message+=$"；工位清场暂不可行：{clearFail}";
                             UpdateWaitingReason(row,message);
                         }
                         continue;
@@ -416,7 +427,9 @@ public sealed partial class ChargingService : IsolatedBackgroundService, IChargi
             {
                 if(TimedOut(row,options.NavigationTimeoutSeconds)){Hold(row,"充电导航超时，保留充电位及路权。");return;}
                 if(!exiting&&!returning&&status.State==AgvTransportTaskState.GoingToDestination)
-                    await port.ReleasePassedApproachAsync(row,ct);
+                {
+                    if(await port.ReleasePassedApproachAsync(row,ct)>0)dispatchWakeup?.Publish();
+                }
                 return;
             }
             var target=returning?row.Route!.ReturnSiteId:exiting?row.Site!.ExitSiteId:row.Site!.ChargingSiteId;

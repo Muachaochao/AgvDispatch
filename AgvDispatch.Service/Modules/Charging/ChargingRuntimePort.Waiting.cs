@@ -5,7 +5,24 @@ namespace AgvDispatch.Service;
 
 public sealed partial class ChargingRuntimePort
 {
-    private async Task<(MapNode Node, string ResourceId)?> WaitingPoint(string id,string vehicleId,CancellationToken ct)
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string,string> waitingPlanFailures=new(StringComparer.OrdinalIgnoreCase);
+    public string? LastWaitingPlanFailure(string vehicleId)=>waitingPlanFailures.TryGetValue(vehicleId,out var reason)?reason:null;
+
+    public bool IsBlockingPickupStation(string vehicleId)
+    {
+        if(dispatch is null || map.Current?.Definition is not {} definition ||
+            !vehicles.TryGet(vehicleId,out var vehicle) || string.IsNullOrWhiteSpace(vehicle.CurrentStation))
+            return false;
+        return dispatch.StationPickupSites.Values.Any(site=>
+            !string.IsNullOrWhiteSpace(site) &&
+            MapRouteSiteMapper.IsSameNode(definition,site,vehicle.CurrentStation));
+    }
+
+    private bool IsPickupStationNode(MapDefinition definition,string siteId)=>
+        dispatch is not null && dispatch.StationPickupSites.Values.Any(site=>
+            !string.IsNullOrWhiteSpace(site) && MapRouteSiteMapper.IsSameNode(definition,site,siteId));
+
+    private async Task<(MapNode Node, string ResourceId)?> WaitingPoint(string id,string vehicleId,CancellationToken ct,bool allowSharedBufferFallback=false)
     {
         if(map.Current is not {} current || Node(id) is not {} node || dispatch is null)return null;
         var dumperWaitingIds=dispatch.GetDumperWaitingSites()
@@ -18,7 +35,11 @@ public sealed partial class ChargingRuntimePort
             .Append(Node(dispatch.DumperDumpingSite??"")?.Id)
             .Append(options.ReturnToStandbyAfterCharging?Node(options.DefaultStandbySiteId)?.Id:null)
             .Where(id=>id is not null).Select(id=>id!).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if(!ChargingWaitingSitePolicy.Allows(node,sharedRoleIds,excludedIds) || node.ResourceIds.Count!=1)return null;
+        var allowed=ChargingWaitingSitePolicy.Allows(node,sharedRoleIds,excludedIds) ||
+            allowSharedBufferFallback && !excludedIds.Contains(node.Id) &&
+            node is { Enabled:true, Type:MapNodeType.WaitingPoint, AllowTrafficStop:true, AllowTransitThrough:false } &&
+            node.AllowChargingWaiting is not false;
+        if(!allowed || node.ResourceIds.Count!=1)return null;
         var resource=current.Definition.Resources.SingleOrDefault(item=>item.Id==node.ResourceIds[0]);
         if(resource is not { Type:TrafficResourceType.Station, Capacity:1, Boundary.Count:>=3 } ||
             current.Definition.Nodes.Any(other=>other.Enabled && other.Id!=node.Id && other.ResourceIds.Contains(resource.Id)))return null;
@@ -39,42 +60,86 @@ public sealed partial class ChargingRuntimePort
 
     public async Task<ChargingWaitingRoute?> PlanWaitingAsync(ChargingSession session,CancellationToken ct)
     {
-        if(map.Current is not {} current || Health(session.VehicleId,true) is not null ||
-            !vehicles.TryGet(session.VehicleId,out var vehicle) || vehicle.BatteryPercent is not (>=0 and <=100) ||
-            Node(vehicle.CurrentStation??"") is not {} source || energy is not {Valid:true} ||
-            !energy.Vehicles.TryGetValue(session.VehicleId,out var profile))return null;
+        ChargingWaitingRoute? Fail(string reason){waitingPlanFailures[session.VehicleId]=reason;return null;}
+        if(map.Current is not {} current)return Fail("没有运行地图。");
+        if(Health(session.VehicleId,true) is {} health)return Fail(health);
+        if(!vehicles.TryGet(session.VehicleId,out var vehicle) || vehicle.BatteryPercent is not (>=0 and <=100))
+            return Fail("车辆实时电量无效，无法评估清场或等桩续航。");
+        if(Node(vehicle.CurrentStation??"") is not {} source)return Fail("车辆当前不在地图命名站点上。");
+        if(energy is not {Valid:true} || !energy.Vehicles.TryGetValue(session.VehicleId,out var profile))
+            return Fail("缺少已核定的车辆能耗参数，无法核验安全等桩续航。");
+        var evacuatingPickup=IsBlockingPickupStation(session.VehicleId);
         var sites=new List<(MapNode Node,string ResourceId)>();
         foreach(var id in options.WaitingSiteIds)
             if(await WaitingPoint(id,session.VehicleId,ct) is {} point)sites.Add(point);
-        if(sites.Any(site=>IsAt(session.VehicleId,site.Node.AgvSiteId!)))return null;
         var unavailable=await resources.GetUnavailableResourceIdsAsync(session.SessionId,ct);
+        if(evacuatingPickup && sites.Count==0)
+        {
+            var dumperWaitingIds=dispatch?.GetDumperWaitingSites()
+                .Select(site=>Node(site)?.Id).Where(id=>id is not null).Select(id=>id!).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var chargerExitIds=options.Sites.Select(site=>Node(site.ExitSiteId)?.Id)
+                .Where(id=>id is not null).Select(id=>id!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var freeDumperBays=dumperWaitingIds.Count(id=>Node(id) is {} n &&
+                n.ResourceIds.All(res=>!unavailable.Contains(res)) && !OccupiedByOther(session.VehicleId,n));
+            var fallbackNodes=current.Definition.Nodes
+                .Where(n=>n is { Enabled:true, Type:MapNodeType.WaitingPoint, AllowTrafficStop:true, AllowTransitThrough:false } &&
+                    n.AllowChargingWaiting is not false && !string.IsNullOrWhiteSpace(n.AgvSiteId))
+                .OrderBy(n=>dumperWaitingIds.Contains(n.Id)?1:0)
+                .ThenBy(n=>chargerExitIds.Contains(n.Id)?1:0)
+                .ThenBy(n=>n.Id,StringComparer.OrdinalIgnoreCase);
+            foreach(var candidate in fallbackNodes)
+            {
+                if(dumperWaitingIds.Contains(candidate.Id) && freeDumperBays<=2)continue;
+                if(await WaitingPoint(candidate.Id,session.VehicleId,ct,allowSharedBufferFallback:true) is {} point)
+                    sites.Add(point);
+            }
+        }
+        if(sites.Count==0)return Fail("暂无已核定且满足净空要求的可用缓冲等待位。");
+        if(sites.Any(site=>IsAt(session.VehicleId,site.Node.AgvSiteId!)))
+        {
+            waitingPlanFailures.TryRemove(session.VehicleId,out _);
+            return null;
+        }
         var predictedWait=session.SiteEstimates.Where(site=>site.StartInSeconds.HasValue)
             .Select(site=>site.StartInSeconds!.Value).DefaultIfEmpty(0).Min();
-        if(predictedWait==0 && vehicle.BatteryPercent<=options.CriticalBatteryPercent)return null;
+        if(!evacuatingPickup && predictedWait==0 && vehicle.BatteryPercent<=options.CriticalBatteryPercent)
+            return Fail("车辆处于严重低电量且未确认空桩等待时长，保持原地优先直赴充电位。");
         var candidates=new List<ChargingWaitingRoute>();
+        var occupiedCount=0;
+        var noRouteCount=0;
+        var lowBatteryCount=0;
         foreach(var (target,parking) in sites)
         {
-            if(unavailable.Contains(parking) || OccupiedByOther(session.VehicleId,target))continue;
+            if(unavailable.Contains(parking) || OccupiedByOther(session.VehicleId,target)){occupiedCount++;continue;}
             var route=planner.PlanForVehicle(source.AgvSiteId!,target.AgvSiteId!,unavailable,session.VehicleId);
-            if(route is not {Nodes.Count:>=2} || route.Nodes.Any(id=>Node(id) is null))continue;
+            if(route is not {Nodes.Count:>=2} || route.Nodes.Any(id=>Node(id) is null)){noRouteCount++;continue;}
             var waitingLeg=Measure(current.Definition,route);
-            if(waitingLeg is null)continue;
+            if(waitingLeg is null){noRouteCount++;continue;}
             var safeCharger=options.Sites.Where(site=>SiteError(site) is null &&
                 site.AllowedVehicleIds.Contains(session.VehicleId,StringComparer.OrdinalIgnoreCase)).Any(site=>
                 planner.PlanChargingApproachForComparison(target.AgvSiteId!,site.ChargingSiteId) is {} onward &&
                 Measure(current.Definition,onward) is {} next && DispatchEnergyForecast.Calculate(vehicle.BatteryPercent!.Value,
                     waitingLeg.Value.Meters,waitingLeg.Value.Seconds+predictedWait,next.Meters,next.Seconds,site.Id,profile,energy).Safe);
-            if(!safeCharger)continue;
+            if(!safeCharger){lowBatteryCount++;continue;}
             candidates.Add(new(current.MapId,current.VersionId,route.Nodes.Select(id=>Node(id)!.AgvSiteId!).ToArray(),parking,
                 route.ResourceIds.Append(parking).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),route.Cost));
         }
-        return candidates.OrderBy(route=>route.Cost).ThenBy(route=>route.Path[^1],StringComparer.Ordinal).FirstOrDefault();
+        var best=candidates.OrderBy(route=>route.Cost).ThenBy(route=>route.Path[^1],StringComparer.Ordinal).FirstOrDefault();
+        if(best is not null){waitingPlanFailures.TryRemove(session.VehicleId,out _);return best;}
+        var parts=new List<string>();
+        if(occupiedCount>0)parts.Add($"{occupiedCount}个等待位被占用");
+        if(noRouteCount>0)parts.Add($"{noRouteCount}个等待位当前无可用路线");
+        if(lowBatteryCount>0)parts.Add($"{lowBatteryCount}个等待位续航余量不足");
+        return Fail("缓冲等待位暂不可用（"+(parts.Count>0?string.Join("，",parts):"无可达安全等待位")+"）。");
     }
 
     public async Task<string?> ValidateWaitingAsync(ChargingSession session,CancellationToken ct)
     {
         if(session.WaitingRoute is not {} route || map.Current is not {} current || current.MapId!=route.MapId ||
-            current.VersionId!=route.MapVersionId || await WaitingPoint(route.Path[^1],session.VehicleId,ct) is not {} target ||
+            current.VersionId!=route.MapVersionId ||
+            await WaitingPoint(route.Path[^1],session.VehicleId,ct,
+                allowSharedBufferFallback:route.Path.Length>=2 && IsPickupStationNode(current.Definition,route.Path[0])) is not {} target ||
             target.ResourceId!=route.ParkingResourceId || !IsAt(session.VehicleId,route.Path[0]) || OccupiedByOther(session.VehicleId,target.Node))
             return "等桩导航的地图、停稳起点或独占停车位核验未通过。";
         var unavailable=await resources.GetUnavailableResourceIdsAsync(session.SessionId,ct);

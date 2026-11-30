@@ -186,6 +186,33 @@ eta.Port.ApproachEstimates["BAY-2"] = new(20, 0);
 await eta.CyclesAsync(1);
 Check(eta.Current.Site?.Id == "BAY-2", "approach travel and traffic delay determine the earliest charging option");
 
+var infeasibleEta = new Fixture(evidence, "infeasible-bay-eta");
+infeasibleEta.Options.Sites = [infeasibleEta.Options.Sites[0], eta.Options.Sites[1]];
+infeasibleEta.Port.UnplannableBays.Add("BAY-1");
+infeasibleEta.Port.ApproachEstimates["BAY-1"] = new(183, 0);
+infeasibleEta.Port.ApproachEstimates["BAY-2"] = new(184, 0);
+await infeasibleEta.CyclesAsync(1);
+Check(infeasibleEta.Current.Site?.Id == "BAY-2",
+    "an estimated free bay with no safe plan cannot defer a feasible bay");
+
+var pickupEvac = new Fixture(evidence, "pickup-evacuation");
+pickupEvac.Port.BlockingPickupVehicles.Add("A");
+pickupEvac.Port.UnplannableBays.Add("BAY-1");
+pickupEvac.Port.WaitingRoute = new("SYNTHETIC-MAP", "V1", ["CNC-111", "WAIT-01"], "RES-WAIT-01", ["RES-WAIT-01"], 3);
+pickupEvac.Port.Sites["A"] = "CNC-111";
+pickupEvac.Port.Put("A", 22);
+await pickupEvac.CyclesAsync(1);
+Check(pickupEvac.Current.Phase == ChargingPhase.GoingToWaitingSite &&
+      pickupEvac.Current.WaitingRoute?.Path[^1] == "WAIT-01" &&
+      pickupEvac.Port.Navigations.Any(n => n.Vehicle == "A" && n.Path[^1] == "WAIT-01"),
+    "a queued low-battery vehicle blocking a pickup station evacuates to a safe waiting bay when no charger is ready");
+pickupEvac.Port.Completed.Add(pickupEvac.Current.CommandId!);
+pickupEvac.Port.Sites["A"] = "WAIT-01";
+pickupEvac.Port.BlockingPickupVehicles.Remove("A");
+await pickupEvac.CyclesAsync(1);
+Check(pickupEvac.Current.Phase == ChargingPhase.Queued && pickupEvac.Current.WaitingRoute is not null,
+    "after evacuating the pickup station the vehicle stays queued at the safe waiting bay until a charger is ready");
+
 var nearRelease = new Fixture(evidence, "near-release");
 nearRelease.Options.EstimatedGainPercentPerMinute = 10;
 nearRelease.Options.EstimatedDockExitSeconds = 10;
@@ -635,7 +662,11 @@ sealed class FakePort(FakeClock clock) : IChargingRuntimePort
     { RecoveryControlAcquisitions++; return ValueTask.FromResult<IDisposable?>(new Lease()); }
     public Task<string?> BusyReasonAsync(string vehicleId, string? ownSessionId, CancellationToken ct) =>
         Task.FromResult(Busy.Contains(vehicleId) ? "Original business/equipment is still active" : null);
+    public HashSet<string> UnplannableBays { get; } = [];
+    public HashSet<string> BlockingPickupVehicles { get; } = [];
+    public bool IsBlockingPickupStation(string vehicleId) => BlockingPickupVehicles.Contains(vehicleId);
     public Task<ChargingRoute?> PlanAsync(string vehicleId, ChargingSite site, CancellationToken ct) => Task.FromResult<ChargingRoute?>(
+        UnplannableBays.Contains(site.Id) ? null :
         new("SYNTHETIC-MAP", "V1", [Sites[vehicleId], site.ChargingSiteId], [site.ChargingSiteId, site.ExitSiteId], [site.ResourceId], 5));
     public ChargingWaitingRoute? WaitingRoute { get; set; }
     public Dictionary<string, ChargingApproachEstimate> ApproachEstimates { get; } = [];

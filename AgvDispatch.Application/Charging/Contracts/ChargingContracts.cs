@@ -268,6 +268,8 @@ public interface IChargingRuntimePort
     Task<ChargingApproachEstimate?> EstimateApproachAsync(string vehicleId, ChargingSite site, string sessionId, CancellationToken ct) =>
         Task.FromResult<ChargingApproachEstimate?>(null);
     Task<ChargingWaitingRoute?> PlanWaitingAsync(ChargingSession session, CancellationToken ct) => Task.FromResult<ChargingWaitingRoute?>(null);
+    bool IsBlockingPickupStation(string vehicleId) => false;
+    string? LastWaitingPlanFailure(string vehicleId) => null;
     Task<bool> ReserveWaitingAsync(ChargingSession session, CancellationToken ct) => Task.FromResult(false);
     Task<string?> ValidateWaitingAsync(ChargingSession session, CancellationToken ct) => Task.FromResult<string?>(null);
     Task<string?> ValidateWaitingRecoveryCloseAsync(ChargingSession session, CancellationToken ct) =>
