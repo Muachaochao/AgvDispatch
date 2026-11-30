@@ -202,6 +202,8 @@ var refusedMerge = TransportRouteWindows.MergeAhead(pocketPlan, 0, 24, FindPocke
 Check(refusedMerge.Absorbed == 0 && ReferenceEquals(refusedMerge.Windows, pocketPlan),
     "后续窗口资源不可用时不得合并，保持原旁停位窗口。");
 var cappedMerge = TransportRouteWindows.MergeAhead(pocketPlan, 0, 3, FindPocketNode, pocketEdgeIndex, _ => true);
+Check(cappedMerge.BlockedBy == "超过窗口段数上限", "pocket fallback identifies the configured edge cap");
+Check(refusedMerge.BlockedBy == "后续路权或车辆净空不满足", "pocket fallback identifies a blocked candidate");
 Check(cappedMerge.Absorbed == 0, "合并后超过合并上限时不得合并。");
 var lastMerge = TransportRouteWindows.MergeAhead(pocketPlan, 1, 24, FindPocketNode, pocketEdgeIndex, _ => true);
 Check(lastMerge.Absorbed == 0, "末窗口无可合并的后续窗口。");

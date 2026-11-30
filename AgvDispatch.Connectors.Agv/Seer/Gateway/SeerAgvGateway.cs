@@ -75,12 +75,12 @@ public sealed partial class SeerAgvGateway(
             if(persisted?.AttemptCount>1)
                 throw new AgvPartialAcceptanceException("原发送已经尝试且车端全部404；无法排除执行后历史丢失，停止自动补发并保留路权。");
 
-            EnsureVehicleCanAcceptCommand(preferredVehicleId, path);
+            var predecessorId = persisted?.AppendAfterVendorTaskId;
+            EnsureVehicleCanAcceptCommand(preferredVehicleId, path, predecessorId is not null);
             if(routeGuard is not null)
             {
                 var check=await routeGuard.CheckRouteAsync(preferredVehicleId,path,cancellationToken);
                 if(!check.Accepted)throw new InvalidOperationException(check.Message);
-                EnsureVehicleCanAcceptCommand(preferredVehicleId,path);
             }
             // Reconcile previously accepted IDs first. A newly closed road must stop a
             // new send without hiding the receipt of a command already on the robot.
@@ -88,7 +88,10 @@ public sealed partial class SeerAgvGateway(
                 await roadClosures.EnterRouteSendAsync(path, cancellationToken);
             if (!useSpecifiedPath && roadClosures?.GetSnapshot().BlockedTraversals.Count > 0)
                 throw new InvalidOperationException("当前地图有道路封锁，3051无法约束车端中间路线；请使用已核验的指定路径导航。");
-            EnsureVehicleCanAcceptCommand(preferredVehicleId, path);
+            if (predecessorId is not null)
+                await VerifyMovingAppendAsync(predecessorId, preferredVehicleId, path, cancellationToken);
+            else
+                EnsureVehicleCanAcceptCommand(preferredVehicleId, path);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -189,7 +192,7 @@ public sealed partial class SeerAgvGateway(
         return true;
     }
 
-    private async Task<(SeerRobotClient Client, IReadOnlyList<SeerTaskSnapshot> Rows, IReadOnlyList<string> Ids)?> ReadChainAsync(string id,CancellationToken ct)
+    private async Task<(SeerRobotClient Client, IReadOnlyList<SeerTaskSnapshot> Rows, IReadOnlyList<string> Ids, AgvTransportChain Chain)?> ReadChainAsync(string id,CancellationToken ct)
     {
         if(chains is null || !string.Equals(options.NavigationCommandMode,"SpecifiedPath",StringComparison.OrdinalIgnoreCase))return null;
         var chain=await chains.FindAsync(id,ct);
@@ -197,7 +200,7 @@ public sealed partial class SeerAgvGateway(
         if(!connections.TryGet(chain.VehicleId,out var client))throw new InvalidOperationException("原任务链车辆未配置，不能扫描其他车辆替代。");
         var ids=AgvTransportSegmentIds.For(id,chain.Path.Count);
         var rows=ids.Count==1 ? new[] { await client.QueryTaskAsync(id,ct) }.Where(r=>r is not null).Cast<SeerTaskSnapshot>().ToArray() : await client.QueryTasksAsync(ids,ct);
-        return (client,rows,ids);
+        return (client,rows,ids,chain);
     }
 
     public async Task<AgvTransportTaskStatus?> GetTransportTaskStatusAsync(string vendorTaskId,string vehicleId,
@@ -234,6 +237,10 @@ public sealed partial class SeerAgvGateway(
         var chain=await ReadChainAsync(vendorTaskId,cancellationToken);
         if(chain is { } evidence)
         {
+            var predecessor = await ReadAppendPredecessorAsync(evidence.Chain, cancellationToken);
+            if (predecessor is { } previous)
+                evidence = (evidence.Client, previous.Rows.Concat(evidence.Rows).ToArray(),
+                    previous.Ids.Concat(evidence.Ids).ToArray(), evidence.Chain);
             var known=evidence.Rows.Where(r=>r.Status!=404).ToArray();
             var complete=known.Length==evidence.Ids.Count;
             var allTerminal=complete && known.All(r=>r.Status is 4 or 5 or 6 or 7);
@@ -301,10 +308,12 @@ public sealed partial class SeerAgvGateway(
         var chain=await ReadChainAsync(vendorTaskId,cancellationToken);
         if(chain is { } evidence)
         {
-            if(evidence.Rows.Count!=evidence.Ids.Count || evidence.Rows.Any(r=>r.Status is not (1 or 2 or 3 or 4 or 5 or 6 or 7)))
-                throw new AgvPartialAcceptanceException("原3066任务链证据缺失或未知，不能推定取消范围；保持冻结并现场核对。");
-            var target=evidence.Ids.Select(id=>evidence.Rows.Single(r=>r.TaskId==id)).FirstOrDefault(r=>r.Status is 1 or 2 or 3);
+            var predecessor = await ReadAppendPredecessorAsync(evidence.Chain, cancellationToken);
+            var target = FindCancellationTarget(evidence.Rows, evidence.Ids);
+            var previousTarget = predecessor is { } previous ? FindCancellationTarget(previous.Rows, previous.Ids) : null;
             if(target is not null) await evidence.Client.CancelNavigationAsync(target.TaskId,options.SmartCancel,cancellationToken);
+            if (previousTarget is not null)
+                await evidence.Client.CancelNavigationAsync(previousTarget.TaskId, options.SmartCancel, cancellationToken);
             // Acceptance does not prove cascade completion; cancellation service rechecks the whole chain.
             return;
         }
@@ -373,7 +382,58 @@ public sealed partial class SeerAgvGateway(
         }
     }
 
-    private void EnsureVehicleCanAcceptCommand(string vehicleId, IReadOnlyList<string> path)
+    private static SeerTaskSnapshot? FindCancellationTarget(IReadOnlyList<SeerTaskSnapshot> rows, IReadOnlyList<string> ids)
+    {
+        if (rows.Count != ids.Count || !rows.Select(row => row.TaskId).ToHashSet(StringComparer.Ordinal).SetEquals(ids) ||
+            rows.Any(row => row.Status is < 1 or > 7))
+            throw new AgvPartialAcceptanceException("原3066任务链证据缺失或未知，不能推定取消范围；保持冻结并现场核对。");
+        return ids.Select(id => rows.Single(row => row.TaskId == id)).FirstOrDefault(row => row.Status is 1 or 2 or 3);
+    }
+
+    private async Task<(SeerRobotClient Client, IReadOnlyList<SeerTaskSnapshot> Rows, IReadOnlyList<string> Ids, AgvTransportChain Chain)?>
+        ReadAppendPredecessorAsync(AgvTransportChain current, CancellationToken ct)
+    {
+        if (!string.Equals(options.TaskMapPreflightMode, "SimulationLocal", StringComparison.OrdinalIgnoreCase) ||
+            current.AppendAfterVendorTaskId is not { } predecessorId)
+            return null;
+        var previous = await ReadChainAsync(predecessorId, ct);
+        if (previous is null || previous.Value.Client.Robot.VehicleId != current.VehicleId ||
+            previous.Value.Chain.Path.LastOrDefault() != current.Path[0])
+            throw new AgvPartialAcceptanceException("追加窗口无法确认原车端任务链，保留两窗路权。");
+        return previous;
+    }
+
+    private async Task VerifyMovingAppendAsync(string predecessorId, string vehicleId, IReadOnlyList<string> path,
+        CancellationToken ct)
+    {
+        if (!string.Equals(options.TaskMapPreflightMode, "SimulationLocal", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(options.NavigationCommandMode, "SpecifiedPath", StringComparison.OrdinalIgnoreCase) ||
+            chains is null || routeGuard is null || !connections.TryGet(vehicleId, out var client) ||
+            !System.Net.IPAddress.TryParse(client.Robot.IpAddress, out var address) || !System.Net.IPAddress.IsLoopback(address))
+            throw new InvalidOperationException("行驶中追加仅允许在具备地图核验的隔离仿真中使用。");
+        if (await ReadChainAsync(predecessorId, ct) is not { } evidence ||
+            evidence.Chain.VehicleId != vehicleId || evidence.Chain.Path.LastOrDefault() != path[0] ||
+            !evidence.Rows.Select(row => row.TaskId).ToHashSet(StringComparer.Ordinal).SetEquals(evidence.Ids) ||
+            evidence.Rows.Any(row => row.Status is not (1 or 2 or 4)))
+            throw new InvalidOperationException("行驶中追加前序任务链缺失、状态异常或起终点不连续。");
+        var running = evidence.Rows.Any(row => row.Status == 2);
+        if (!running && evidence.Rows.Any(row => row.Status != 4))
+            throw new InvalidOperationException("前序任务未确认执行或完成。");
+
+        EnsureVehicleCanAcceptCommand(vehicleId, path, running);
+        var now = AgvDispatch.Application.Runtime.BusinessClock.Provider.GetUtcNow();
+        if (!stateCache.TryGet(vehicleId, out var robot) ||
+            robot.Charging == true ||
+            robot.LastSuccessfulPollAt is not { } sampledAt ||
+            sampledAt > now.AddSeconds(1) || now - sampledAt > TimeSpan.FromMilliseconds(options.StaleAfterMs) ||
+            (!running && (robot.VelocityX is not { } vx || !double.IsFinite(vx) || Math.Abs(vx) > 0.02 ||
+                robot.VelocityY is not { } vy || !double.IsFinite(vy) || Math.Abs(vy) > 0.02 ||
+                robot.AngularVelocity is not { } angular || !double.IsFinite(angular) || Math.Abs(angular) > 0.02)) ||
+            robot.Tasks.Any(row => row.Status is 1 or 2 or 3 && !evidence.Ids.Contains(row.TaskId, StringComparer.Ordinal)))
+            throw new InvalidOperationException("行驶中追加遥测过期，或车端存在其他未结束的任务。");
+    }
+
+    private void EnsureVehicleCanAcceptCommand(string vehicleId, IReadOnlyList<string> path, bool verifiedAppend = false)
     {
         if (path is null || path.Count < 2)
         {
@@ -399,8 +459,8 @@ public sealed partial class SeerAgvGateway(
         if (robot.Blocked != false || AgvObstaclePolicy.IsBlocked(robot))
             throw new InvalidOperationException($"AGV {vehicleId}受阻或避障状态未知，保持原任务等待，禁止追加新运输命令。");
 
-        if (string.IsNullOrWhiteSpace(robot.CurrentStation) ||
-            !string.Equals(robot.CurrentStation, path[0], StringComparison.OrdinalIgnoreCase))
+        if (!verifiedAppend && (string.IsNullOrWhiteSpace(robot.CurrentStation) ||
+            !string.Equals(robot.CurrentStation, path[0], StringComparison.OrdinalIgnoreCase)))
         {
             throw new InvalidOperationException(
                 $"AGV {vehicleId}当前站点{robot.CurrentStation ?? "<未知>"}与路径起点{path[0]}不一致。");

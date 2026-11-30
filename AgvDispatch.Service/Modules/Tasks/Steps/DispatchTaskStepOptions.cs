@@ -13,6 +13,7 @@ public sealed class DispatchTaskStepOptions
     // Reserve and dispatch one bounded route window at a time. The vehicle stops
     // at a configured node role before requesting the next window.
     public bool RollingReservationEnabled { get; set; } = true;
+    public bool SimulationAppendRollingWindowWhileMoving { get; set; }
     public int RollingWindowMinimumEdges { get; set; } = 2;
     public int RollingWindowMaximumEdges { get; set; } = 12;
     // R17: zero disables the hard ceiling for compatibility. When positive, a

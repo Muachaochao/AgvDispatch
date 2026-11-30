@@ -17,7 +17,8 @@ public static class VehicleReadiness
         TimeSpan maximumAge,
         IReadOnlyCollection<string>? idleOperatingStates = null,
         decimal? minimumBatteryPercent = null,
-        bool rejectCharging = false)
+        bool rejectCharging = false,
+        bool allowActiveTransport = false)
     {
         if (vehicle is not null && vehicle.Connection != ConnectionState.Online)
             return "车辆离线。";
@@ -32,7 +33,7 @@ public static class VehicleReadiness
             return "车辆急停、阻挡、阻塞报警或健康状态未知。";
         if (rejectCharging && robot.Charging == true)
             return "车端报告正在充电，不能发送运输命令。";
-        if (robot.Tasks.Any(task => task.Status is 1 or 2 or 3))
+        if (!allowActiveTransport && robot.Tasks.Any(task => task.Status is 1 or 2 or 3))
             return "车辆存在未结束的车端任务。";
         if (vehicle is not null && idleOperatingStates is not null &&
             !idleOperatingStates.Contains(vehicle.OperatingState, StringComparer.OrdinalIgnoreCase))

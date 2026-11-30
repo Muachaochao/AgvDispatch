@@ -43,6 +43,11 @@ public sealed class AgvTransportChainLookup(ISqlSugarClient database) : IAgvTran
         if(payload.BusinessTaskId!=businessTaskId || payload.VehicleId!=row.VehicleId || payload.Path is null ||
             payload.Path.Count is < 2 or > 2048 || payload.Path.Any(string.IsNullOrWhiteSpace))
             throw new InvalidOperationException("原运输任务链身份或路径无效。");
-        return new(businessTaskId,payload.VehicleId,payload.Path.ToArray(), row.AttemptCount, row.Status == (int)AgvCommandStatus.Sending);
+        if (payload.AppendWhileMoving && string.IsNullOrWhiteSpace(payload.PreviousVendorTaskId))
+            throw new InvalidOperationException("追加运输任务缺少原车端窗口身份。");
+        return new(businessTaskId,payload.VehicleId,payload.Path.ToArray(), row.AttemptCount, row.Status == (int)AgvCommandStatus.Sending)
+        {
+            AppendAfterVendorTaskId = payload.AppendWhileMoving ? payload.PreviousVendorTaskId : null
+        };
     }
 }

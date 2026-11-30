@@ -144,19 +144,20 @@ export interface DispatchTrafficEvent {
   occurredAt: string;
 }
 
+export const reportReadTimeoutMs = 55000;
+
 export async function dispatchRead<T>(
   path: string,
   signal?: AbortSignal,
   body?: Record<string, unknown>,
+  timeoutMs = ['/api/simulation/scheme-select', '/api/simulation/scheme-start'].includes(path) ? 180000 : 15000,
 ): Promise<T> {
   const response = await http.request<T>({
     url: proxyPath(path),
     method: body ? "POST" : "GET",
-    timeout: ['/api/simulation/scheme-select', '/api/simulation/scheme-start'].includes(path) ? 180000 : 15000,
+    timeout: timeoutMs,
     data: body,
-    signal: signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(15000)])
-      : AbortSignal.timeout(['/api/simulation/scheme-select', '/api/simulation/scheme-start'].includes(path) ? 180000 : 15000),
+    signal,
   });
   return response as T;
 }

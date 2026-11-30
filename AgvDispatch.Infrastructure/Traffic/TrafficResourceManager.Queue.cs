@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgvDispatch.Application.Abstractions;
+using AgvDispatch.Domain.Maps;
 using AgvDispatch.Domain.Tasks;
 using AgvDispatch.Infrastructure.Persistence.Entities;
 
@@ -64,14 +65,30 @@ public sealed partial class TrafficResourceManager
             catalog.TryGet(id, out var definition) && definition.Capacity > 0 &&
             leases[id].Where(l => !comparer.Equals(l.TaskId, owner))
                 .Select(l => l.TaskId).Distinct(comparer).Count() < definition.Capacity);
-        return requests.Where(r => ValidOwner(r.Row) && Ahead(r.Row) && CanAcquireAll(r.Row.TaskId, r.Resources))
+        var eligible = requests.Where(r => ValidOwner(r.Row) && CanAcquireAll(r.Row.TaskId, r.Resources)).ToArray();
+        var pocketExitResources = (IsPocketExit(current) ? requested : Array.Empty<string>())
+            .Concat(eligible.Where(r => IsPocketExit(r.Row)).SelectMany(r => r.Resources))
+            .Where(id => catalog.TryGet(id, out var resource) && resource.Type == TrafficResourceType.Intersection)
+            .ToHashSet(comparer);
+        bool QueuedBeforeCurrent(TrafficRequestEntity row)
+        {
+            if (row.WaitingSinceUtc is not { } since) return false;
+            if (current.WaitingSinceUtc is not { } currentSince) return true;
+            return since < currentSince || since == currentSince &&
+                StringComparer.Ordinal.Compare(row.TaskId, taskId) < 0;
+        }
+        return eligible
             .OrderByDescending(r => Priority(r.Row)).ThenByDescending(r => FullBoxContinuation(r.Row))
             .ThenBy(r => CalledAt(r.Row)).ThenBy(r => r.Row.TaskId, StringComparer.Ordinal)
             .SelectMany(r => r.Resources.Where(id => requestedIds.Contains(id) &&
+                (pocketExitResources.Contains(id) ? QueuedBeforeCurrent(r.Row) : Ahead(r.Row)) &&
                 !leases[id].Any(l => comparer.Equals(l.TaskId, r.Row.TaskId)))
                 .Select(id => (ResourceId: id, r.Row.TaskId)))
             .ToLookup(item => item.ResourceId, item => item.TaskId, comparer);
     }
+
+    private static bool IsPocketExit(TrafficRequestEntity row) => row is { WaitingCategory: "Route", MapId: not null } &&
+        row.Source?.StartsWith("SIM-ROAD-HOLD-", StringComparison.OrdinalIgnoreCase) == true;
 
     // B07-FIX C5: a charging bay reservation carries an explicit charging priority and is a system owner, not an optimizer score.
     private static bool IsChargingBayRequest(TrafficRequestEntity row) =>

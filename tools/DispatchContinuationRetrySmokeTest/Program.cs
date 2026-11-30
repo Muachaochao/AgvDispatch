@@ -21,7 +21,8 @@ void Check(bool value, string message) { if (!value) throw new Exception(message
 var root = Path.Combine(Path.GetTempPath(), "agv-continuation-retry-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 using var db = DatabaseFactory.Create(new() { DatabasePath = Path.Combine(root, "isolated.db") });
-var catalog = new TrafficResourceCatalog([new("R", TrafficResourceType.NarrowAisle), new("R2", TrafficResourceType.NarrowAisle)]);
+var catalog = new TrafficResourceCatalog([new("R", TrafficResourceType.NarrowAisle),
+    new("R2", TrafficResourceType.NarrowAisle), new("R3", TrafficResourceType.NarrowAisle)]);
 await new DatabaseInitializer(db, catalog).InitializeAsync(default);
 var tasks = new DispatchTaskRepository(db); var orchestration = new DispatchOrchestrationRepository(db);
 var traffic = new TrafficResourceManager(db, catalog, new(TimeSpan.FromSeconds(30)));
@@ -29,8 +30,11 @@ var map = new ActiveMapRuntime();
 map.Replace(new("M", "V1", new("fixture", "synthetic", "Cartesian", "m",
     [new("BUS-A", 0, 0, MapNodeType.Station, true, [], "A"), new("BUS-B", 10, 0, MapNodeType.Station, true, [], "B"),
      new("BUS-C", 0, 10, MapNodeType.Station, true, [], "C"), new("BUS-D", 10, 10, MapNodeType.Station, true, [], "D")],
-    [new("AB", "BUS-A", "BUS-B", 10, 1, true, true, ["R"]), new("CD", "BUS-C", "BUS-D", 10, 1, true, true, ["R2"])],
-    [new("R", TrafficResourceType.NarrowAisle), new("R2", TrafficResourceType.NarrowAisle)]), DateTimeOffset.UtcNow));
+    [new("AB", "BUS-A", "BUS-B", 10, 1, true, true, ["R"]), new("CD", "BUS-C", "BUS-D", 10, 1, true, true, ["R2"]),
+     new("BC", "BUS-B", "BUS-C", 15, 1, true, true, ["R3"])],
+    [new("R", TrafficResourceType.NarrowAisle), new("R2", TrafficResourceType.NarrowAisle),
+     new("R3", TrafficResourceType.NarrowAisle)]), DateTimeOffset.UtcNow));
+catalog.Replace(MapCorridorResources.Enrich(map.Current!.Definition).Resources);
 var outbox = new AgvCommandOutboxRepository(db, map);
 var cache = new VehicleCache(); var signals = new Signals(); var gate = new Gate(); var monitor = new Monitor();
 var charging = new ChargingGuard();
@@ -147,7 +151,75 @@ Check(secondRow.Status == (int)AgvCommandStatus.Sent && secondRow.VendorCommandI
     "an acknowledgement journal failure after acceptance does not block MarkSent");
 Check(journal.Kinds.Contains("AgvSendAcknowledged") && journal.Failed == 1, "the journal failure was observed and absorbed");
 
+await traffic.ReleaseStepAsync(first.StepId, default);
+var moving = await tasks.TryCreateAsync("ST3", "DUMP", 50, default);
+await tasks.MarkAcknowledgedAsync(moving.Task.TaskId, default);
+var movingStep = (await tasks.GetStepsAsync(moving.Task.TaskId, default)).First();
+var movingWindows = new AgvTransportRouteWindow[]
+{
+    new(0, "A", "B", ["A", "B"], ["AB"], ["R"], false),
+    new(1, "B", "C", ["B", "C"], ["BC"], ["R3"], true)
+};
+await traffic.RecordRouteAsync(new(movingStep.StepId, movingStep.TaskId, "Z", "A", "B", ["AB"], ["R"], false, "fixture")
+    { MapId = "M", MapVersionId = "V1" }, default);
+Check((await traffic.TryAcquireAsync(movingStep.StepId, movingStep.TaskId, "Z", ["R"], default)).Acquired,
+    "moving test owns the first window");
+Check(await outbox.TryPrepareTransportWindowAsync(movingStep.TaskId, movingStep.StepId, "Z", "A", "C",
+    movingWindows[0], movingWindows, null, null, default), "moving test prepares the original command");
+var originalMoving = (await outbox.GetDueCommandsAsync(DateTimeOffset.UtcNow.AddSeconds(1), 50, default))
+    .Single(c => c.TaskId == movingStep.TaskId);
+var originalClaim = await outbox.TryClaimAsync(originalMoving.CommandId, DateTimeOffset.UtcNow, default);
+var originalVendor = JsonSerializer.Deserialize<AgvTransportCommandPayload>(originalClaim!.PayloadJson, json)!.BusinessTaskId;
+await outbox.MarkSentAsync(originalMoving.CommandId, originalVendor, default);
+var movingTask = (await orchestration.GetExecutingTasksAsync(default)).Single(t => t.TaskId == movingStep.TaskId);
+var planner = new MovingRoutePlanner();
+var orchestrator = new DispatchTaskOrchestrator(NullLogger<DispatchTaskOrchestrator>.Instance, dispatch, orchestration,
+    outbox, gateway, cache, map, new MapOptions(), planner, traffic, gate);
+var prepareMoving = typeof(DispatchTaskOrchestrator).GetMethod("TryPrepareMovingWindowAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+Task PrepareMoving() => (Task)prepareMoving.Invoke(orchestrator, [movingTask, CancellationToken.None])!;
+cache.Row = goodVehicle with { VehicleId = "Z", X = 5, CurrentStation = "A", VelocityX = 0.3,
+    LastSuccessfulPollAt = DateTimeOffset.UtcNow, Tasks = [new(originalVendor, 2, null)] };
+planner.Occupied.Add("BC");
+await PrepareMoving();
+Check(await outbox.GetOpenTransportCommandAsync(movingStep.TaskId, default) is null,
+    "a physically occupied next window is never appended");
+planner.Occupied.Clear();
+await traffic.RecordRouteAsync(new("block-step", "block-task", "V", "B", "C", ["BC"], ["R3"], false, "fixture")
+    { MapId = "M", MapVersionId = "V1" }, default);
+Check((await traffic.TryAcquireAsync("block-step", "block-task", "V", ["R3"], default)).Acquired,
+    "the fixture can block the next window with another task's lease");
+await PrepareMoving();
+Check(await outbox.GetOpenTransportCommandAsync(movingStep.TaskId, default) is null,
+    "a next window reserved by another vehicle falls back to the original endpoint");
+await traffic.ReleaseStepAsync("block-step", default);
+await PrepareMoving();
+var appended = await outbox.GetOpenTransportCommandAsync(movingStep.TaskId, default);
+var appendedPayload = appended is null ? null : JsonSerializer.Deserialize<AgvTransportCommandPayload>(appended.PayloadJson, json);
+Check(appendedPayload is { AppendWhileMoving: true } && appendedPayload.PreviousVendorTaskId == originalVendor,
+    "a clear next window is durably prepared before arriving at the boundary");
+var expectedLeases = appendedPayload!.Windows[1].ResourceIds.Append("R");
+Check((await traffic.GetStepHeldResourceIdsAsync(movingStep.TaskId, movingStep.StepId, default))!.ToHashSet().SetEquals(expectedLeases),
+    "preparing an append retains both the moving vehicle's original and newly granted leases");
+await PrepareMoving();
+Check((await outbox.GetOpenTransportCommandAsync(movingStep.TaskId, default))?.CommandId == appended!.CommandId,
+    "repeated motion polls reuse the pending command");
+foreach (var (variable, value) in new[] { ("Faulted", false), ("CommunicationOnline", true),
+    ("BoxPresent", true), ("FullBoxRequestAcknowledged", true) }) signals.Put("ST3", variable, value);
+signals.Put("DUMP", "Faulted", false);
+Check(await guard.CheckPendingCommandAsync(appended!, default) is null,
+    "send-time safety accepts a healthy moving append while the vehicle is still on the previous window");
+cache.Row = cache.Row with { Blocked = true };
+Check(await guard.CheckPendingCommandAsync(appended!, default) is not null,
+    "send-time safety continues to block a moving append if the vehicle becomes obstructed");
+
 Console.WriteLine($"PASS {checks} continuation retry checks; isolated SQLite and fake gateway only.");
+
+sealed class MovingRoutePlanner : IRoutePlanner
+{
+    public HashSet<string> Occupied { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public RoutePlan? Plan(string source, string destination, IReadOnlySet<string> unavailableResourceIds) => null;
+    public IReadOnlySet<string> GetVehicleOccupiedEdgeIds(MapDefinition definition, string source, string vehicleId) => Occupied;
+}
 
 sealed class Journal : IExecutionEvidenceJournal
 {

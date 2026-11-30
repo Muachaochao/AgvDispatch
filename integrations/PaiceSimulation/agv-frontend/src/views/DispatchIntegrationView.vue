@@ -50,6 +50,7 @@ import {
 import {
   dispatchRead,
   downloadIntegrationRecord,
+  reportReadTimeoutMs,
   type DispatchMonitor,
   type DispatchStatus,
   type DispatchReport,
@@ -145,6 +146,8 @@ let metadataRoot: string | undefined, metadataScenario: string | undefined;
 let lastRenderSource: SourceMap | null = null;
 const clock = ref(Date.now());
 const clockTimer = setInterval(() => (clock.value = Date.now()), 1000);
+const monitorReceivedAt = ref(0);
+const monitorRefreshFailed = ref(false);
 const businessNow = computed(() => {
   const deviceTime = status.value?.device?.time;
   return typeof deviceTime === "number" && Number.isFinite(deviceTime)
@@ -161,9 +164,17 @@ const fresh = computed(
 const cars = computed(() => status.value?.device?.cars ?? {});
 const section = defineModel<DispatchSection>({ required: true });
 const props = defineProps<{ taskId?: string }>();
-const waitFresh = computed(() => connected.value && dispatchWaitSnapshotFresh(monitor.value, businessNow.value));
+const waitFresh = computed(() => status.value?.running === true &&
+  dispatchWaitSnapshotFresh(monitor.value, monitorReceivedAt.value, clock.value));
+const waitRefreshNotice = computed(() => {
+  if (!waitFresh.value || (!monitorRefreshFailed.value && connected.value)) return "";
+  return `上次更新 ${new Date(monitorReceivedAt.value).toLocaleTimeString()}，正在重试`;
+});
+const waitBusinessNow = computed(() => waitRefreshNotice.value
+  ? Date.parse(monitor.value?.traffic?.capturedAt ?? "")
+  : businessNow.value);
 const waitingApplications = computed(() => trafficWaitRows(
-  waitFresh.value ? monitor.value?.traffic?.requests ?? [] : [], businessNow.value,
+  waitFresh.value ? monitor.value?.traffic?.requests ?? [] : [], waitBusinessNow.value,
 ));
 watch(resourcePageCount, count => { resourcePage.value = Math.min(resourcePage.value, count); });
 const waitsByTask = computed(() => {
@@ -661,6 +672,8 @@ async function poll() {
     const live = await dispatchRead<DispatchStatus>(
       "/api/simulation/live",
       pageAbort.signal,
+      undefined,
+      section.value === "report" ? reportReadTimeoutMs : undefined,
     );
     if (disposed || revision !== actionRevision) return;
     status.value = { ...status.value!, ...live, chargingSessions: live.chargingSessions ?? null };
@@ -668,9 +681,8 @@ async function poll() {
     connected.value = true;
     if (!detailPolling) void pollDetails(live, revision);
   } catch (e) {
-    if (!disposed) {
+    if (!disposed && revision === actionRevision) {
       connected.value = false;
-      monitor.value = null;
       error.value = e instanceof Error ? e.message : String(e);
     }
   } finally {
@@ -686,7 +698,10 @@ async function pollDetails(live: DispatchStatus, revision: number) {
     const needsMetadata =
       !status.value?.map || live.rootName !== metadataRoot || scenarioKey !== metadataScenario;
     const full = needsMetadata
-      ? await dispatchRead<DispatchStatus>("/api/simulation", pageAbort.signal)
+      ? await dispatchRead<DispatchStatus>(
+          "/api/simulation", pageAbort.signal, undefined,
+          section.value === "report" ? reportReadTimeoutMs : undefined,
+        )
       : null;
     if (!sameInstance()) return;
     if (full) { metadataRoot = live.rootName; metadataScenario = scenarioKey; }
@@ -734,11 +749,22 @@ async function pollDetails(live: DispatchStatus, revision: number) {
       tasks.value = results[0].value.items ?? [];
     if (results[1]?.status === "fulfilled") {
       const snapshot = results[1].value;
-      monitor.value = snapshot?.connected ? snapshot : null;
-      resources.value = snapshot?.connected ? snapshot.resources ?? [] : [];
-    } else if (results[1]?.status === "rejected" || !next.running) {
+      if (snapshot?.connected && Number.isFinite(Date.parse(snapshot.traffic?.capturedAt ?? ""))) {
+        monitor.value = snapshot;
+        resources.value = snapshot.resources ?? [];
+        monitorReceivedAt.value = clock.value = Date.now();
+        monitorRefreshFailed.value = false;
+      } else {
+        monitorRefreshFailed.value = true;
+      }
+    } else if (results[1]?.status === "rejected") {
+      monitorRefreshFailed.value = true;
+    }
+    if (!next.running) {
       monitor.value = null;
       resources.value = [];
+      monitorReceivedAt.value = 0;
+      monitorRefreshFailed.value = false;
     }
     const failures = results.filter(
       (r) => r.status === "rejected",
@@ -889,7 +915,9 @@ async function selectReport(id: string) {
   reportBusy.value = !!id;
   if (!id) return;
   try {
-    const result = await dispatchRead<DispatchReport>(`/api/simulation/report?id=${encodeURIComponent(id)}`, pageAbort.signal);
+    const result = await dispatchRead<DispatchReport>(
+      `/api/simulation/report?id=${encodeURIComponent(id)}`, pageAbort.signal, undefined, reportReadTimeoutMs,
+    );
     if (!disposed && historicalReportId.value === id) historicalReport.value = result;
   } catch (e) {
     if (!disposed && historicalReportId.value === id) reportError.value = e instanceof Error ? e.message : String(e);
@@ -924,6 +952,8 @@ watch(
     tasks.value = [];
     resources.value = [];
     monitor.value = null;
+    monitorReceivedAt.value = 0;
+    monitorRefreshFailed.value = false;
     taskPollCounter = 0;
   },
 );
@@ -1233,6 +1263,7 @@ onBeforeUnmount(() => {
         <span v-if="calls.length" class="muted">{{ !scenarioActive ? '本轮记录 · ' : '' }}已完成 {{ calls.filter(row => row.wait.type === 'success').length }}/{{ calls.length }} 单</span>
       </div>
       <p v-if="status?.running && !waitFresh" class="muted">路权快照暂不可用，等待原因可能不完整。</p>
+      <p v-else-if="waitRefreshNotice" class="muted">{{ waitRefreshNotice }}。</p>
       <p v-else-if="waitFresh && monitor?.traffic?.requestsTruncated" class="muted">后台快照仅包含部分路权请求。</p>
       <el-table :data="calls" row-key="planIndex" size="small" max-height="460" empty-text="开始业务呼叫计划后显示逐单进度">
         <el-table-column label="工位" width="142"><template #default="{ row }">
@@ -1249,6 +1280,7 @@ onBeforeUnmount(() => {
     <section v-if="section === 'monitor'" class="monitor-kpis" aria-label="仿真运行指标">
       <article v-for="kpi in monitorKpis" :key="kpi.key" :class="['monitor-kpi', `kpi-${kpi.key}`, `tone-${kpi.tone}`]">
         <span>{{ kpi.label }}</span><b>{{ kpi.value }}</b><small>{{ kpi.detail }}</small>
+        <small v-if="waitRefreshNotice && (kpi.label === '等待路权' || kpi.label === '平均等待')">{{ waitRefreshNotice }}</small>
       </article>
     </section>
     <div v-if="section === 'monitor'" class="dispatch-body">
@@ -1564,6 +1596,12 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="status?.history?.length" class="muted">已从本机全部仿真实例找回 {{ status.history.length }} 份历史报告，选择后可读取原报告和回放。</p>
         <p>{{ reportBusy ? '正在读取报告' : ({ passed: "通过", failed: "失败", aborted: "已中止" } as Record<string, string>)[displayedReport?.status ?? ""] ?? displayedReport?.status ?? "暂无报告" }}</p>
+        <dl v-if="displayedReport" class="report-metrics" aria-label="业务报告指标">
+          <div><dt>仿真倍率</dt><dd>{{ displayedReport.simulationRate ? `${displayedReport.simulationRate}×` : '—' }}</dd></div>
+          <div><dt>业务用时</dt><dd>{{ elapsedLabel(typeof displayedReport.metrics?.durationSeconds === 'number' ? displayedReport.metrics.durationSeconds : undefined) }}</dd></div>
+          <div><dt>实际用时</dt><dd>{{ elapsedLabel(typeof displayedReport.metrics?.wallDurationSeconds === 'number' ? displayedReport.metrics.wallDurationSeconds : undefined) }}</dd></div>
+          <div><dt>最大待派车积压</dt><dd>{{ displayedReport.metrics?.maximumWaitingTasks ?? '—' }}</dd></div>
+        </dl>
         <el-alert v-if="reportError" :title="reportError" type="error" :closable="false" />
         <el-alert
           v-if="displayedReport?.firstFailure || displayedReport?.message"
@@ -1769,6 +1807,14 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
+.report-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px 16px;
+  margin: 0 0 12px;
+}
+.report-metrics dt { color: var(--ui-text-3); font-size: 12px; }
+.report-metrics dd { margin: 2px 0 0; color: var(--ui-text); font-weight: 650; }
 .lower-grid.report-grid {
   grid-template-columns: minmax(0, 1fr);
 }

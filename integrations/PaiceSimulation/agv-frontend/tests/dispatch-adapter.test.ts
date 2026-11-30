@@ -6,7 +6,6 @@ import {
   convertDispatchMap,
   applyImportRoadDirections,
   sourcePointTraffic,
-  dispatchSceneMap,
   dispatchViews,
   transportTasks,
   publishedDispatchMap,
@@ -14,6 +13,7 @@ import {
   dispatchRoutePoints,
   resolveMapSiteId,
   roadnetFingerprint,
+  dispatchSceneMap,
   selectWebSimulationMap,
   simulationRoadnetName,
 } from "../src/integration/dispatch-adapter.ts";
@@ -55,12 +55,33 @@ test("route waits use the source clock and group actual holders by occupied reso
   ]);
 });
 
-test("live traffic waits expire when the snapshot fails or stops updating", () => {
+test("live traffic freshness uses wall receipt time, including at accelerated rates", () => {
   const timestamp = Date.parse("2026-11-20T12:00:00Z");
-  const monitor = { connected: true, traffic: { capturedAt: "2026-11-20T12:00:00Z", requests: [] } };
-  assert.equal(monitoring.dispatchWaitSnapshotFresh(monitor, timestamp + 3000), true);
-  assert.equal(monitoring.dispatchWaitSnapshotFresh(monitor, timestamp + 15000), false);
-  assert.equal(monitoring.dispatchWaitSnapshotFresh({ ...monitor, connected: false }, timestamp), false);
+  const monitor = { connected: true, traffic: { capturedAt: "2026-11-20T12:10:00Z", requests: [] } };
+  assert.equal(monitoring.dispatchWaitSnapshotFresh(monitor, timestamp, timestamp + 3000), true);
+  assert.equal(monitoring.dispatchWaitSnapshotFresh(monitor, timestamp, timestamp + 9000), true);
+  assert.equal(monitoring.dispatchWaitSnapshotFresh(monitor, timestamp, timestamp + 10000), false);
+  assert.equal(monitoring.dispatchWaitSnapshotFresh({ ...monitor, connected: false }, timestamp, timestamp), false);
+});
+
+test("straight reciprocal lanes render as bidirectional while disabled and curved lanes stay unchanged", () => {
+  const map = dispatchSceneMap({
+    unit: "m", coordinateSystem: "test",
+    nodes: [
+      { id: "A", x: 0, y: 0, type: "Waypoint" }, { id: "B", x: 2, y: 0, type: "Waypoint" },
+    ],
+    edges: [
+      { id: "AB", from: "A", to: "B", distance: 2, speedLimit: .75, geometryKind: "Line", resourceIds: ["R"] },
+      { id: "BA", from: "B", to: "A", distance: 2, speedLimit: .75, geometryKind: "Line", resourceIds: ["R"] },
+      { id: "AC", from: "A", to: "B", distance: 2, speedLimit: .75, geometryKind: "CubicBezier",
+        controlPoints: [{ x: .3, y: 1 }, { x: 1.7, y: 1 }], resourceIds: ["R"] },
+      { id: "OFF", from: "A", to: "B", distance: 2, speedLimit: .75, geometryKind: "Line", resourceIds: ["R"], enabled: false },
+    ],
+  });
+  assert.equal(map.edges.find(edge => edge.id === "AB")?.direction, "TWO_WAY");
+  assert.equal(map.edges.find(edge => edge.id === "BA")?.direction, "TWO_WAY");
+  assert.equal(map.edges.find(edge => edge.id === "AC")?.direction, "ONE_WAY");
+  assert.equal(map.edges.some(edge => edge.id === "OFF"), false);
 });
 
 const definition = {

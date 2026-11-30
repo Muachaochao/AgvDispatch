@@ -100,7 +100,11 @@ class ReplayEvidence:
         if self.latest_observation and time == self.latest_observation[0]:
             self.attach_position(row)
         relevant_release = kind == 'traffic-release' and (extra.get('detail') or {}).get('waitingRelated')
-        if kind == 'charging-relay':
+        if kind == 'layby-junction-released' or (
+                kind in ('traffic-log-resourcereleased', 'traffic-log-resourceacquired') and
+                any(resource.startswith('X-') for resource in extra.get('resourceIds', []))):
+            priority = 5
+        elif kind == 'charging-relay':
             priority = 4
         elif (relevant_release or group == 'anomaly' or kind in {
             'task-created', 'command-sent', 'device-accepted', 'device-rejected',
@@ -163,6 +167,7 @@ class ReplayEvidence:
     def traffic_lifecycle(self, rows):
         titles = {'Requested': '申请路权', 'Waiting': '等待路权', 'Acquired': '取得路权', 'Held': '保留路权',
                   'Released': '释放路权', 'SegmentReleased': '逐路段释放', 'BlockingStarted': '出现资源阻塞',
+                  'ResourceReleased': '释放资源租约', 'ResourceAcquired': '取得资源租约',
                   'BlockersChanged': '占用方变化', 'BlockingCleared': '资源阻塞解除'}
         for row in records(rows):
             kind = row.get('Kind')
@@ -348,6 +353,13 @@ class ReplayEvidence:
         site = car.get('station') or car.get('site')
         if isinstance(site, str):
             position['site'] = site
+            if site.startswith('SIM-ROAD-HOLD-') and car.get('moving') is False:
+                junction = 'X-' + site.removeprefix('SIM-ROAD-HOLD-')
+                if junction in row.get('resourceIds', []):
+                    if row['kind'] == 'traffic-log-resourcereleased':
+                        row.update(title='旁停位主路租约已释放', stationId=site, layByJunction=junction)
+                    elif row['kind'] == 'traffic-log-resourceacquired':
+                        row.update(title='旁停位出位路权已获授', stationId=site, layByJunction=junction)
         row['position'] = position
 
     def observe_position(self, sample, time):
@@ -426,7 +438,10 @@ class ReplayEvidence:
         while self.position_targets:
             self.attach_position(self.position_targets.popleft())
         results, used = [], 0
-        for _, _, row in sorted(self.events, reverse=True):
+        ranked = ((2 if priority == 5 and row['kind'] != 'layby-junction-released' and
+                   'layByJunction' not in row else priority, sequence, row)
+                  for priority, sequence, row in self.events)
+        for _, _, row in sorted(ranked, reverse=True):
             row_size = len(json.dumps(row, ensure_ascii=False, allow_nan=False).encode('utf-8')) + 64
             if used + row_size > budget:
                 self.omitted += 1

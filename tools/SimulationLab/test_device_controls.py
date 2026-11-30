@@ -241,6 +241,69 @@ class DeviceNetworkTests(unittest.IsolatedAsyncioTestCase):
             driver.cancel()
             await asyncio.gather(driver, return_exceptions=True)
 
+    async def test_opt_in_appends_only_connected_windows_and_carries_speed(self):
+        car = self.f.car
+        car.nodes['LM1']['x'], car.nodes['LM2']['x'] = .5, 1
+        car.edges['LM1', 'LM2'] = car.edges['LM0', 'LM1']
+        first = {'move_task_list': [dict(task_id='first', source_id='LM0', id='LM1')]}
+        second = {'move_task_list': [dict(task_id='second', source_id='LM1', id='LM2')]}
+        self.assertEqual(0, (await self.request(3066, first))['ret_code'])
+        driver = asyncio.create_task(car.drive())
+        try:
+            await self.wait_until(lambda: car.current == 'first' and car.moving, 'First window did not start')
+            self.assertEqual(400, (await self.request(3066, second))['ret_code'])
+            car.allow_moving_append = True
+            self.assertEqual(400, (await self.request(3066, {'move_task_list': [
+                dict(task_id='disconnected', source_id='LM0', id='LM1')]}))['ret_code'])
+            self.assertEqual(0, (await self.request(3066, second))['ret_code'])
+            self.assertEqual(1, car.tasks['second'])
+            await self.wait_until(lambda: car.current == 'second', 'Second window did not start')
+            self.assertEqual(4, car.tasks['first'])
+            self.assertGreater(car.robokit_reply(1100, {})['vx'], 0)
+            await self.wait_until(lambda: car.tasks['second'] == 4, 'Second window did not finish')
+            self.assertEqual(0, car.robokit_reply(1100, {})['vx'])
+        finally:
+            driver.cancel()
+            await asyncio.gather(driver, return_exceptions=True)
+
+    async def test_cancelled_predecessor_cancels_appended_window(self):
+        car = self.f.car
+        car.allow_moving_append = True
+        car.nodes['LM1']['x'], car.nodes['LM2']['x'] = 1, 2
+        car.edges['LM1', 'LM2'] = car.edges['LM0', 'LM1']
+        self.assertEqual(0, (await self.request(3066, {'move_task_list': [
+            dict(task_id='first', source_id='LM0', id='LM1')]}))['ret_code'])
+        driver = asyncio.create_task(car.drive())
+        try:
+            await self.wait_until(lambda: car.current == 'first' and car.moving, 'First window did not start')
+            self.assertEqual(0, (await self.request(3066, {'move_task_list': [
+                dict(task_id='second', source_id='LM1', id='LM2')]}))['ret_code'])
+            self.assertEqual(0, (await self.request(3003, {'taskId': 'first'}))['ret_code'])
+            await self.wait_until(lambda: car.tasks['second'] == 6, 'Appended window was not cancelled')
+            self.assertNotEqual('LM2', car.station)
+        finally:
+            driver.cancel()
+            await asyncio.gather(driver, return_exceptions=True)
+
+    async def test_no_granted_append_stops_at_original_window_boundary(self):
+        car = self.f.car
+        car.allow_moving_append = True
+        car.nodes['LM1']['x'], car.nodes['LM2']['x'] = .5, 1
+        car.edges['LM1', 'LM2'] = car.edges['LM0', 'LM1']
+        self.assertEqual(0, (await self.request(3066, {'move_task_list': [
+            dict(task_id='first', source_id='LM0', id='LM1')]}))['ret_code'])
+        driver = asyncio.create_task(car.drive())
+        try:
+            await self.wait_until(lambda: car.tasks['first'] == 4, 'Original window did not finish')
+            self.assertEqual('LM1', car.station)
+            self.assertEqual(0, car.robokit_reply(1100, {})['vx'])
+            self.assertEqual(0, (await self.request(3066, {'move_task_list': [
+                dict(task_id='second', source_id='LM1', id='LM2')]}))['ret_code'])
+            await self.wait_until(lambda: car.tasks['second'] == 4, 'Stopped vehicle did not resume')
+        finally:
+            driver.cancel()
+            await asyncio.gather(driver, return_exceptions=True)
+
     async def test_near_vehicle_blocks_motion_and_resumes_when_clear(self):
         car = self.f.car
         car.nodes['LM1']['x'] = 5

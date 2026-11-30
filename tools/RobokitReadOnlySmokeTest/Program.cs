@@ -291,8 +291,55 @@ using(var db=DatabaseFactory.Create(new(){DatabasePath=Path.Combine(directory,"t
     Check(robot.Types.Count(t=>t.Type==3066)==beforePreSend,"本机发送前车辆状态检查失败没有3066副作用");
     File.WriteAllText(Path.Combine(directory,"result.json"),JsonSerializer.Serialize(new{created.Task.TaskId,step.StepId,command.CommandId,command.Status,command.AttemptCount}));
 }
+options.TaskMapPreflightMode = "SimulationLocal";
+var appendGateway = new SeerAgvGateway(cache, manager, options, new MovingWindowChains(), new MovingWindowRouteGuard());
+cache.ApplyTelemetry("SIM", new AgvRobotTelemetry(0.5, 0, 0, 1, "LM1", null, 90, false, false,
+    "Moving", "LM1", "LM2", 0.5, [new("APPEND-W1", 2, null)], [], DateTimeOffset.Now)
+    { VelocityX = 0.4, VelocityY = 0, AngularVelocity = 0 }, TimeSpan.FromMilliseconds(1));
+robot.SetTask("APPEND-W1", 3);
+var beforeAppend = robot.Types.Count(t => t.Type == 3066);
+try
+{
+    await appendGateway.CreateTransportTaskAsync("APPEND-W2", "SIM", ["LM2", "LM3"], null, default);
+    throw new Exception("暂停前序任务仍发送追加窗口");
+}
+catch (AgvPreSendDeferredException)
+{
+    Check(robot.Types.Count(t => t.Type == 3066) == beforeAppend, "前序车端窗口暂停时拒绝写3066");
+}
+robot.SetTask("APPEND-W1", 2);
+Check(await appendGateway.CreateTransportTaskAsync("APPEND-W2", "SIM", ["LM2", "LM3"], null, default) == "APPEND-W2" &&
+    robot.Types.Count(t => t.Type == 3066) == beforeAppend + 1 &&
+    robot.LastMoves[0].GetProperty("source_id").GetString() == "LM2",
+    "隔离仿真在车辆仍向LM2行驶时，使用同车前序身份追加LM2到LM3");
+await appendGateway.CancelTaskAsync("APPEND-W2", default);
+Check(robot.LastCancel == "APPEND-W1" &&
+    (await appendGateway.GetTransportTaskStatusAsync("APPEND-W2", default))?.State == AgvTransportTaskState.Cancelled,
+    "重叠窗口取消核对前序和追加任务，两个窗口均终态才确认取消");
+
 Console.WriteLine("Private SQLite evidence: "+directory);
 Console.WriteLine($"RobokitReadOnlySmokeTest: {checks} checks passed");
+
+sealed class MovingWindowChains : IAgvTransportChainLookup
+{
+    public Task<AgvTransportChain?> FindAsync(string businessTaskId, CancellationToken ct) =>
+        Task.FromResult<AgvTransportChain?>(businessTaskId switch
+        {
+            "APPEND-W1" => new(businessTaskId, "SIM", ["LM1", "LM2"]),
+            "APPEND-W2" => new(businessTaskId, "SIM", ["LM2", "LM3"], 1) { AppendAfterVendorTaskId = "APPEND-W1" },
+            _ => null
+        });
+}
+
+sealed class MovingWindowRouteGuard : IRobokitTaskMapPreflight
+{
+    public Task<RobokitTaskMapCheck> CheckAsync(string vehicleId, string currentSite, string pickup, string waiting,
+        string dumping, string mapId, string versionId, CancellationToken ct) =>
+        Task.FromResult(new RobokitTaskMapCheck(false, "仅核验测试路线。"));
+
+    public Task<RobokitTaskMapCheck> CheckRouteAsync(string vehicleId, IReadOnlyList<string> path, CancellationToken ct) =>
+        Task.FromResult(new RobokitTaskMapCheck(vehicleId == "SIM" && path.SequenceEqual(["LM2", "LM3"]), "本地协议夹具。"));
+}
 
 sealed class PresendChain : IAgvTransportChainLookup
 {

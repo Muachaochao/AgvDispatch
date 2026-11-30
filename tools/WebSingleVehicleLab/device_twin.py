@@ -98,6 +98,10 @@ class DeviceTwin:
         self.tasks = {}
         self.queue = asyncio.Queue()
         self.current = None
+        self.allow_moving_append = settings.get('DispatchTaskSteps', {}).get(
+            'SimulationAppendRollingWindowWhileMoving', False) is True
+        self.navigation_tail = None
+        self.moving_append_boundaries = set()
         self.loaded = False
         self.memory = bytearray(MEMORY_BYTES)
         for station in self.station_definitions():
@@ -360,6 +364,8 @@ class DeviceTwin:
             item = await self.queue.get()
             tid = item['task_id']
             if self.tasks[tid] in (6, 7):
+                self.moving_append_boundaries.discard(tid)
+                self.current_speed_mps = 0.0
                 self.queue.task_done()
                 continue
             if item.get('kind') == 'safety_retreat':
@@ -367,6 +373,13 @@ class DeviceTwin:
                 self.queue.task_done()
                 continue
             chain = self.task_chain_position.get(tid)
+            predecessor = item.get('append_predecessor')
+            if predecessor is not None and self.tasks.get(predecessor) != 4:
+                self.tasks[tid] = 6
+                self.moving_append_boundaries.discard(tid)
+                self.current_speed_mps = 0.0
+                self.queue.task_done()
+                continue
             if chain is not None and chain[0] >= chain[1]:
                 self.tasks[tid] = 6
                 self.log('vendor-segment-cancelled', task_id=tid, chain_index=chain[0], cancel_from=chain[1],
@@ -381,10 +394,15 @@ class DeviceTwin:
                          station=self.station, x=self.x, y=self.y, source_id=item['source_id'])
                 self.queue.task_done()
                 continue
+            points = self.path_points(item['source_id'], item['id'])
+            if self.current_speed_mps > 0 and len(points) > 1:
+                (ax, ay), (bx, by) = points[:2]
+                heading = math.atan2(by - ay, bx - ax)
+                if math.cos(heading - self.angle) < math.cos(math.radians(30)):
+                    self.current_speed_mps = 0.0
             self.current = tid
             self.tasks[tid] = 2
-            self.log('movement-start', task_id=tid, command=item)
-            points = self.path_points(item['source_id'], item['id'])
+            self.log('movement-start', task_id=tid, command=item, entry_speed_mps=self.current_speed_mps)
             edge = self.edges[item['source_id'], item['id']][0]
             self.motion_edge = edge.get('id')
             self.motion_source, self.motion_target = item['source_id'], item['id']
@@ -444,7 +462,11 @@ class DeviceTwin:
                     self.consume_battery(seconds=0.1)
             self.distance_meters += moved_meters
             self.consume_battery(distance=moved_meters)
-            self.current_speed_mps = 0.0
+            carry_speed = (tid in self.moving_append_boundaries and
+                           self.tasks[tid] == 2 and not self.obstacle and not self.paused)
+            self.moving_append_boundaries.discard(tid)
+            if not carry_speed:
+                self.current_speed_mps = 0.0
             if self.tasks[tid] not in (6, 7):
                 self.station = item['id']
                 self.moving = False
@@ -763,18 +785,33 @@ class DeviceTwin:
                 return dict(ret_code=400,err_msg='Duplicate ids or discontinuous task chain')
             if any((item['source_id'],item['id']) not in self.edges for item in items):
                 return dict(ret_code=400,err_msg='Unknown or reverse-only edge')
-            if not self.at_site(items[0]['source_id']) or self.current or not self.queue.empty():
+            busy = self.current is not None or not self.queue.empty()
+            tail = self.navigation_tail
+            appending = (self.allow_moving_append and busy and tail is not None and
+                         self.tasks.get(tail['task_id']) in (1, 2) and
+                         tail['id'] == items[0]['source_id'] and not tail.get('operation') and
+                         not self.paused and not self.obstacle and not self.blocked_now())
+            if (busy and not appending) or (not busy and not self.at_site(items[0]['source_id'])):
                 return dict(ret_code=400,err_msg='Vehicle busy or source mismatch')
             for item in items:
                 if item['task_id'] in self.tasks:
                     return dict(ret_code=400,err_msg='Duplicate id')
             cancel_count = self.cancel_final_return_segments if items[-1].get('operation') == 'JackUnload' else 0
             cancel_from = max(0, len(items) - cancel_count) if cancel_count else None
+            previous_id = tail['task_id'] if appending else None
+            if appending:
+                self.moving_append_boundaries.add(previous_id)
+                self.log('moving-window-appended', predecessor_task_id=previous_id,
+                         next_task_id=items[0]['task_id'], station=items[0]['source_id'])
             for index, item in enumerate(items):
+                if self.allow_moving_append and previous_id is not None:
+                    item = dict(item, append_predecessor=previous_id)
                 self.tasks[item['task_id']]=1
                 if cancel_from is not None:
                     self.task_chain_position[item['task_id']] = (index, cancel_from)
                 self.queue.put_nowait(item)
+                previous_id = item['task_id']
+                self.navigation_tail = item
             if cancel_from is not None:
                 self.cancel_final_return_segments = 0
                 self.log('vendor-chain-cancel-scheduled', task_ids=[item['task_id'] for item in items],

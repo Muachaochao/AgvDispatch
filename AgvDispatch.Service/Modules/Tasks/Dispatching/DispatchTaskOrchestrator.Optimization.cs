@@ -445,10 +445,14 @@ public sealed partial class DispatchTaskOrchestrator
         var windows = partial?.Windows ?? PlanInitialTransportWindows(route, map);
         if (map is not null) windows = TransportRouteWindows.NormalizeResources(windows, map);
         var firstWindow = windows[0];
-        var reservation = await _trafficLayer.AcquireAsync(new(step.StepId, task.TaskId, vehicle.VehicleId,
+        var grant = await _trafficLayer.AcquireFirstWindowAsync(new(step.StepId, task.TaskId, vehicle.VehicleId,
             firstWindow.Source, firstWindow.Destination, firstWindow.EdgeIds, firstWindow.ResourceIds,
             false, "滚动全局匹配完成，仅按有效优先级申请首个安全路权窗口。")
-            { MapId = map?.MapId, MapVersionId = map?.VersionId, QueuePriority = priority }, ct);
+            { MapId = map?.MapId, MapVersionId = map?.VersionId, QueuePriority = priority },
+            windows, map, _stepOptions, routePlanner, ct);
+        var reservation = grant.Reservation;
+        windows = grant.Windows;
+        firstWindow = windows[0];
         if (!reservation.Acquired) return Reject("traffic", "等待公共资源 " + reservation.BlockingResourceId + "；已取得的有效路权继续保留。");
         var commandPrepared = false;
         try

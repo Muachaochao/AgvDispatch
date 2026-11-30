@@ -500,9 +500,27 @@ public sealed class DispatchTaskStepCoordinator(
             "规划完成，申请首个安全路权窗口；后续窗口在车辆停稳后续约。")
             { MapId = planningMap?.MapId, MapVersionId = planningMap?.VersionId };
 
-        var reservation = selectedWindows is not null
-            ? new TrafficReservationResult(true)
-            : await _trafficLayer.AcquireAsync(observation, cancellationToken);
+        var reservation = new TrafficReservationResult(true);
+        if (selectedWindows is null)
+        {
+            if (string.IsNullOrWhiteSpace(retainedWaitingResource))
+            {
+                var grant = await _trafficLayer.AcquireFirstWindowAsync(observation, windows,
+                    planningMap, options, routePlanner, cancellationToken);
+                reservation = grant.Reservation;
+                windows = grant.Windows;
+                firstWindow = windows[0];
+                observation = observation with
+                {
+                    Destination = firstWindow.Destination, EdgeIds = firstWindow.EdgeIds,
+                    ResourceIds = firstWindow.ResourceIds
+                };
+            }
+            else
+            {
+                reservation = await _trafficLayer.AcquireAsync(observation, cancellationToken);
+            }
+        }
         if (!reservation.Acquired)
         {
             logger.LogDebug(

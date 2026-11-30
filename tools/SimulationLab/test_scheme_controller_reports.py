@@ -201,6 +201,32 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(car['loaded'])
         self.assertIsNone(car['batteryPercent'])
 
+    def test_replay_separates_pocket_motion_from_junction_lease(self):
+        pocket = 'SIM-ROAD-HOLD-CAD2-J0956'
+        junction = 'X-CAD2-J0956'
+        rows = [
+            ('CAD2-J0956', pocket + '-IN', True, 'STEP-abc-W02', 'AGV-01', []),
+            (pocket, None, False, None, None, []),
+            (pocket, None, False, None, 'AGV-02', [dict(vehicleId='AGV-01', resourceIds=[junction])]),
+            (pocket, None, False, None, 'AGV-01', []),
+            (pocket, pocket + '-OUT', True, 'STEP-abc-W03-01', 'AGV-01', []),
+        ]
+        with (self.run / 'observations.jsonl').open('w', encoding='utf-8') as stream:
+            for index, (station, edge, moving, command, owner, waiting) in enumerate(rows):
+                car = dict(x=1, y=2, station=station, motionEdge=edge, moving=moving, current_task=command)
+                leases = [dict(resourceId=junction, vehicleId=owner)] if owner else []
+                stream.write(json.dumps(dict(time=index, device=dict(cars={'AGV-01': car}),
+                    tasks={}, leases=leases, trafficWaitRequests=waiting)) + '\n')
+        result = replay(self.runtime, self.identity)
+        states = [frame['vehicles'][0]['layBy'] for frame in result['timeline']]
+        self.assertEqual([row['state'] for row in states], ['entering', 'stopped', 'waiting', 'granted', 'exiting'])
+        self.assertEqual(states[1]['junctionHolders'], [])
+        self.assertEqual(states[2]['junctionHolders'], ['AGV-02'])
+        self.assertEqual(states[2]['waitingResources'], [junction])
+        self.assertEqual(states[4]['windowNumber'], 3)
+        release = next(event for event in result['events'] if event['kind'] == 'layby-junction-released')
+        self.assertEqual(release['resourceIds'], [junction])
+
     def test_replay_response_size_is_bounded_even_for_large_repeated_waiting_chains(self):
         self.observations(90, '等待' * 2500)
         with patch('simulation_reports.MAX_RESPONSE_BYTES', 50000):

@@ -196,6 +196,7 @@ public sealed class CompletedTransportRouteReleaseService(
 
         var destination = destinationMatches[0];
         var destinationResources = destination.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var layByBoundary = windowBoundary && TransportRouteWindows.IsLayByStop(destination.Id);
         var waitingBay = (DispatchTaskStepType)step.StepType == DispatchTaskStepType.DeliverFullBoxToDumper
             ? await resources.GetAsync(taskId, ct)
             : null;
@@ -222,7 +223,8 @@ public sealed class CompletedTransportRouteReleaseService(
             if (string.IsNullOrWhiteSpace(lease.LeaseId) ||
                 lease.MapId != map.MapId || lease.MapVersionId != map.VersionId ||
                 lease.VehicleId != step.VehicleId ||
-                string.Equals(lease.ResourceId, reservedBay, StringComparison.OrdinalIgnoreCase))
+                string.Equals(lease.ResourceId, reservedBay, StringComparison.OrdinalIgnoreCase) ||
+                layByBoundary && destinationResources.Contains(lease.ResourceId))
                 continue;
             // Polygon resources, including generated AUTO-CORRIDOR-* guards, are released only when
             // the complete body envelope is outside them. Boundaryless resources need edge or node
@@ -269,10 +271,15 @@ public sealed class CompletedTransportRouteReleaseService(
         if (candidates.Count == 0)
             return new(0, "前序路段仍被车体覆盖或只剩终点资源，继续保留。");
 
-        var released = await resources.ReleasePassedLeasesAsync(taskId, stepId, candidates,
-            windowBoundary ? "原厂家窗口已完成且车辆在安全点停稳，按完整包络释放已通过的旧窗口资源；当前停点资源及仍被车体覆盖或几何无法核定的下一窗口资源继续保留，原业务步骤未完成。" :
-                "车辆已完成原运输并停到明确终点；释放该步骤已走过的全部前序路权，终点资源继续保留。",
-            ct);
+        var reason = windowBoundary
+            ? "原厂家窗口已完成且车辆在安全点停稳，按完整包络释放已通过的旧窗口资源；当前停点资源及仍被车体覆盖或几何无法核定的下一窗口资源继续保留，原业务步骤未完成。"
+            : "车辆已完成原运输并停到明确终点；释放该步骤已走过的全部前序路权，终点资源继续保留。";
+        if (layByBoundary)
+        {
+            var clearanceCheckedAt = (clock ?? AgvDispatch.Application.Runtime.BusinessClock.Provider).GetUtcNow();
+            reason += $"旁停位={destination.Id}，窗口={payload.WindowIndex + 1}，停稳反馈={observed:O}，厂家完成反馈={terminal!.UpdatedAt:O}，完整包络清出核验={clearanceCheckedAt:O}。";
+        }
+        var released = await resources.ReleasePassedLeasesAsync(taskId, stepId, candidates, reason, ct);
         if (released > 0) trafficWakeup?.Publish();
         return new(released, released == 0
             ? "并发状态已变化，本轮未删除路权。"

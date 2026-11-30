@@ -3,9 +3,11 @@ import json
 import math
 import re
 
-from replay_events import ReplayEvidence
+from replay_events import ReplayEvidence, records, resource_ids
 
 REPORT_ID = re.compile(r'^[a-f0-9]{32}$')
+LAY_BY_PREFIX = 'SIM-ROAD-HOLD-'
+WINDOW_NUMBER = re.compile(r'-W(\d+)(?:-|$)')
 MAX_REPORT_BYTES = 2 * 1024 * 1024
 MAX_TASK_DETAILS_BYTES = 48 * 1024 * 1024
 # Long factory campaigns retain large raw observations. Keep file, line,
@@ -14,6 +16,56 @@ MAX_REPLAY_BYTES = 2 * 1024 * 1024 * 1024
 MAX_LINE_BYTES = 4 * 1024 * 1024
 MAX_RESPONSE_BYTES = 7 * 1024 * 1024
 MAX_REPLAY_FRAMES = 2000
+
+
+def _lay_by_observations(sample, previous, evidence):
+    cars = sample.get('device', {}).get('cars', {})
+    pockets = {}
+    for vehicle, car in cars.items():
+        site, edge = car.get('station') or car.get('site') or '', car.get('motionEdge') or ''
+        if edge.startswith(LAY_BY_PREFIX) and edge.endswith(('-IN', '-OUT')):
+            pockets[vehicle] = (edge[:-4], 'exiting') if edge.endswith('-OUT') else (edge[:-3], 'entering')
+        elif site.startswith(LAY_BY_PREFIX) and car.get('moving') is False:
+            pockets[vehicle] = (site, 'stopped')
+    if not pockets:
+        return {}
+    junctions = {'X-' + pocket[len(LAY_BY_PREFIX):] for pocket, _ in pockets.values()}
+    holders = {junction: set() for junction in junctions}
+    raw_leases = sample.get('leases')
+    for lease in records(raw_leases):
+        resource = lease.get('ResourceId') or lease.get('resourceId')
+        owner = lease.get('VehicleId') or lease.get('vehicleId')
+        if resource in holders and isinstance(owner, str):
+            holders[resource].add(owner)
+    waiting = {}
+    for request in records(sample.get('trafficWaitRequests')):
+        vehicle = request.get('VehicleId') or request.get('vehicleId')
+        if vehicle in pockets:
+            waiting.setdefault(vehicle, set()).update(resource_ids(request.get('ResourceIds', request.get('resourceIds'))))
+    result = {}
+    for vehicle, (pocket, motion) in pockets.items():
+        junction = 'X-' + pocket[len(LAY_BY_PREFIX):]
+        owners = sorted(holders[junction]) if isinstance(raw_leases, list) else None
+        old = previous.get(vehicle, {})
+        same_pocket = old.get('pocketId') == pocket
+        waited = sorted(waiting.get(vehicle, ()))
+        state = motion
+        if motion == 'stopped' and waited:
+            state = 'waiting'
+        elif (motion == 'stopped' and same_pocket and owners is not None and vehicle in owners and
+              (old['state'] == 'granted' or old['state'] in ('stopped', 'waiting') and
+               old.get('junctionHolders') is not None and vehicle not in old['junctionHolders'])):
+            state = 'granted'
+        command = cars[vehicle].get('current_task') or ''
+        number = WINDOW_NUMBER.search(command) if isinstance(command, str) else None
+        result[vehicle] = dict(pocketId=pocket, state=state, junctionId=junction, junctionHolders=owners,
+                               waitingResources=waited, windowNumber=int(number[1]) if number else
+                               old.get('windowNumber') if same_pocket and state in ('stopped', 'waiting') else None)
+        if (same_pocket and vehicle in (old.get('junctionHolders') or ()) and
+                owners is not None and vehicle not in owners and motion == 'stopped'):
+            evidence.add(sample['time'], 'layby-junction-released', 'traffic', '旁停位主路租约已释放（采样）',
+                         '路权采样', vehicleId=vehicle, stationId=pocket, resourceIds=[junction])
+    return result
 
 
 def _linked(path):
@@ -268,7 +320,7 @@ def replay(runtime, identity):
     timeline_bytes = 0
     stride = 1
 
-    def append_sample(index, value, final=False):
+    def append_sample(index, value, lay_bys, final=False):
         nonlocal stride, timeline, timeline_bytes
         vehicles = [dict(vehicleId=vehicle, x=car.get('x'), y=car.get('y'), angle=car.get('angle'),
             site=car.get('station') or car.get('site'), loaded=car.get('loaded'), moving=car.get('moving'),
@@ -277,6 +329,9 @@ def replay(runtime, identity):
             paused=car.get('paused'), offline=car.get('offline'),
             waitReason=car.get('waitReason'), taskId=car.get('current_task'))
             for vehicle, car in value.get('device', {}).get('cars', {}).items()]
+        for vehicle in vehicles:
+            if vehicle['vehicleId'] in lay_bys:
+                vehicle['layBy'] = lay_bys[vehicle['vehicleId']]
         tasks = []
         for tid, task in value.get('tasks', {}).items():
             if not isinstance(task, dict):
@@ -301,14 +356,16 @@ def replay(runtime, identity):
             timeline_bytes = sum(row[2] for row in timeline)
 
     count = 0
+    lay_bys = {}
     for index, line in enumerate(lines()):
         count = index + 1
         value = json.loads(line)
         evidence.observe(value)
+        lay_bys = _lay_by_observations(value, lay_bys, evidence)
         if index % stride == 0:
-            append_sample(index, value)
+            append_sample(index, value, lay_bys)
     if count and timeline[-1][0] != count - 1:
-        append_sample(count - 1, value, final=True)
+        append_sample(count - 1, value, lay_bys, final=True)
     events, coverage = evidence.finish(event_budget)
     return dict(id=identity, timeline=sorted((row[1] for row in timeline), key=lambda frame: frame["time"]), map=navigation, mapMessage=map_message,
                 events=events, evidence=coverage,
