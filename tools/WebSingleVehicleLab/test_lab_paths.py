@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from lab_paths import DEFAULT_LAB_NAME, read_ready, resolve_lab_root
 
@@ -26,6 +27,12 @@ class LabPathsTests(unittest.TestCase):
 
     def test_new_default(self):
         self.assertEqual(resolve_lab_root([], self.workspace), self.root.resolve())
+
+    def test_controller_workspace_used_by_map_import(self):
+        with patch.dict('os.environ', {'AGV_SIMULATION_WORKSPACE': str(self.workspace)}):
+            self.assertEqual(resolve_lab_root(['--root', str(self.root)]), self.root.resolve())
+            with self.assertRaises(RuntimeError):
+                resolve_lab_root(['--root', str(self.workspace.parent / self.root.name)])
 
     def test_explicit_old_root_preserved(self):
         old = self.artifacts / 'web-single-vehicle-20261020'

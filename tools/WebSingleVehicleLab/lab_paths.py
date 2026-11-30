@@ -1,6 +1,7 @@
 """Resolve one explicit private laboratory; old and new instances never migrate."""
 import argparse
 import json
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -8,7 +9,7 @@ DEFAULT_LAB_NAME = 'web-single-vehicle-20261021-28stage'
 
 
 def resolve_lab_root(argv=None, workspace=None):
-    workspace = Path(workspace or Path(__file__).resolve().parents[2]).resolve()
+    workspace = Path(workspace or os.environ.get('AGV_SIMULATION_WORKSPACE') or Path(__file__).resolve().parents[2]).resolve()
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--root', default=str(workspace / 'artifacts' / DEFAULT_LAB_NAME))
     arguments, _ = parser.parse_known_args(argv)
