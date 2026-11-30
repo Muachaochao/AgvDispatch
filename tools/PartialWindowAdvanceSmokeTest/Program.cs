@@ -97,3 +97,58 @@ var minimum = PartialWindowAdvance.Plan(windows, 1, id => nodes.GetValueOrDefaul
     new HashSet<string>(["L5"]), [Passing("L5", "L3", "X-N3")], Parking, null, minimumEdges: 2);
 Check(minimum.Windows is null, "推进段短于最少段数（N1 只有 1 段）时不拆分");
 Console.WriteLine($"PartialWindowAdvanceSmokeTest: {passed} checks passed");
+
+// Lay-by pocket splitting: when main-lane nodes are non-stopping Waypoints, PartialWindowAdvance can cut into a free SIM-ROAD-HOLD-* pocket.
+var layByNodes = new Dictionary<string, MapNode>(StringComparer.OrdinalIgnoreCase)
+{
+    ["S0"] = new("S0", 0, 0, MapNodeType.Intersection, true, ["X-S0"]),
+    ["J1"] = new("J1", 1, 0, MapNodeType.Waypoint, true, ["X-J1"]) { AllowTrafficStop = false },
+    ["J2"] = new("J2", 2, 0, MapNodeType.Waypoint, true, ["X-J2"]) { AllowTrafficStop = false },
+    ["J3"] = new("J3", 3, 0, MapNodeType.Station, true, ["X-J3"]),
+    ["SIM-ROAD-HOLD-J1"] = new("SIM-ROAD-HOLD-J1", 1, 2, MapNodeType.WaitingPoint, true, ["SIM-STOP-J1"])
+        { AllowTrafficStop = true, AllowDumperWaiting = false, AllowChargingWaiting = false, AllowTransitThrough = false },
+    ["P"] = new("P", 9, 9, MapNodeType.Station, true, ["X-P"]),
+};
+var layByEdges = new Dictionary<string, MapEdge>(StringComparer.OrdinalIgnoreCase)
+{
+    ["E1"] = new("E1", "S0", "J1", 1, 1, false, true, ["L1"]),
+    ["E2"] = new("E2", "J1", "J2", 1, 1, false, true, ["L2"]),
+    ["E3"] = new("E3", "J2", "J3", 1, 1, false, true, ["L3"]),
+    ["P-IN"] = new("P-IN", "J1", "SIM-ROAD-HOLD-J1", 2, 1, false, true, ["LP-IN"]),
+    ["P-OUT"] = new("P-OUT", "SIM-ROAD-HOLD-J1", "J1", 2, 1, false, true, ["LP-OUT"]),
+};
+IReadOnlyList<string> LayByResourcesOf(AgvTransportRouteWindow window) =>
+    window.Path.SelectMany(site => layByNodes[site].ResourceIds)
+        .Concat(window.EdgeIds.SelectMany(edge => layByEdges[edge].ResourceIds))
+        .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+IReadOnlyCollection<string> LayByParking(string site) => layByNodes.TryGetValue(site, out var n) ? n.ResourceIds : [];
+var layByNext = new AgvTransportRouteWindow(1, "S0", "J3", ["S0", "J1", "J2", "J3"], ["E1", "E2", "E3"], [], true);
+layByNext = layByNext with { ResourceIds = LayByResourcesOf(layByNext) };
+var layByWindows = new[] { issued, layByNext };
+var blockedL3 = new HashSet<string>(["L3"], StringComparer.OrdinalIgnoreCase);
+var layByHolder = new TrafficBlockingHolder("AGV-B", "TASK-B", "STEP-B", true, ["L3"], ["L3", "X-P"], "P", "运输中");
+
+var withoutEdges = PartialWindowAdvance.Plan(layByWindows, 1, id => layByNodes.GetValueOrDefault(id),
+    LayByResourcesOf, blockedL3, [layByHolder], LayByParking);
+Check(withoutEdges.Windows is null, "不传路网边表时主干道无停点仍保持整窗等待");
+
+var withLayBy = PartialWindowAdvance.Plan(layByWindows, 1, id => layByNodes.GetValueOrDefault(id),
+    LayByResourcesOf, blockedL3, [layByHolder], LayByParking, edges: layByEdges);
+Check(withLayBy.Windows is { Count: 3 } &&
+      withLayBy.Windows[1].Destination == "SIM-ROAD-HOLD-J1" &&
+      withLayBy.Windows[1].EdgeIds.SequenceEqual(["E1", "P-IN"]) &&
+      withLayBy.Windows[2].Source == "SIM-ROAD-HOLD-J1" &&
+      withLayBy.Windows[2].EdgeIds.SequenceEqual(["P-OUT", "E2", "E3"]) &&
+      withLayBy.Windows[2].Final,
+    "主干道无直接停点时，分批路权可切入空闲旁停位 SIM-ROAD-HOLD-J1");
+
+var blockedPocket = new HashSet<string>(["L3", "SIM-STOP-J1"], StringComparer.OrdinalIgnoreCase);
+var pocketUnavailable = PartialWindowAdvance.Plan(layByWindows, 1, id => layByNodes.GetValueOrDefault(id),
+    LayByResourcesOf, blockedPocket, [layByHolder], LayByParking, edges: layByEdges);
+Check(pocketUnavailable.Windows is null, "旁停位资源不可用时不得切入该旁停位");
+
+var pocketBodyBlocked = PartialWindowAdvance.Plan(layByWindows, 1, id => layByNodes.GetValueOrDefault(id),
+    LayByResourcesOf, blockedL3, [layByHolder], LayByParking,
+    occupiedEdges: new HashSet<string>(["P-IN"], StringComparer.OrdinalIgnoreCase), edges: layByEdges);
+Check(pocketBodyBlocked.Windows is null, "旁停位入口边有车体占位时不得切入该旁停位");
+Console.WriteLine($"PartialWindowAdvanceSmokeTest (total): {passed} checks passed");

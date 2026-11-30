@@ -28,7 +28,8 @@ public static class PartialWindowAdvance
         Func<string, IReadOnlyCollection<string>> destinationResources,
         IReadOnlyCollection<string>? retained = null,
         int minimumEdges = 1,
-        IReadOnlySet<string>? occupiedEdges = null)
+        IReadOnlySet<string>? occupiedEdges = null,
+        IReadOnlyDictionary<string, MapEdge>? edges = null)
     {
         ArgumentNullException.ThrowIfNull(windows);
         if (nextIndex < 1 || nextIndex >= windows.Count) return new(null, "只拆分尚未下发的后续窗口。");
@@ -50,17 +51,36 @@ public static class PartialWindowAdvance
         }
         var future = holders.SelectMany(holder => holder.RemainingRouteResourceIds).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var lower = Math.Max(1, minimumEdges);
+        var layBys = edges is null ? null : TransportRouteWindows.FindLayBys(findNode, edges);
         for (var cut = next.Path.Count - 2; cut >= lower; cut--)
         {
-            if (findNode(next.Path[cut]) is not { } node || !TransportRouteWindows.IsStableStop(node, null)) continue;
-            var prefix = new AgvTransportRouteWindow(next.Index, next.Source, next.Path[cut],
-                next.Path.Take(cut + 1).ToArray(), next.EdgeIds.Take(cut).ToArray(), [], false);
+            if (findNode(next.Path[cut]) is not { } node) continue;
+            AgvTransportRouteWindow prefix;
+            AgvTransportRouteWindow remainder;
+            string stopLabel;
+            if (TransportRouteWindows.IsStableStop(node, null))
+            {
+                prefix = new AgvTransportRouteWindow(next.Index, next.Source, next.Path[cut],
+                    next.Path.Take(cut + 1).ToArray(), next.EdgeIds.Take(cut).ToArray(), [], false);
+                remainder = new AgvTransportRouteWindow(next.Index + 1, next.Path[cut], next.Destination,
+                    next.Path.Skip(cut).ToArray(), next.EdgeIds.Skip(cut).ToArray(), [], next.Final);
+                stopLabel = $"安全点{next.Path[cut]}";
+            }
+            else if (layBys is not null && layBys.TryGetValue(node.Id, out var layBy) &&
+                     !string.Equals(next.Source, layBy.Site, StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(next.Destination, layBy.Site, StringComparison.OrdinalIgnoreCase))
+            {
+                prefix = new AgvTransportRouteWindow(next.Index, next.Source, layBy.Site,
+                    [.. next.Path.Take(cut + 1), layBy.Site], [.. next.EdgeIds.Take(cut), layBy.EntryEdge], [], false);
+                remainder = new AgvTransportRouteWindow(next.Index + 1, layBy.Site, next.Destination,
+                    [layBy.Site, .. next.Path.Skip(cut)], [layBy.ExitEdge, .. next.EdgeIds.Skip(cut)], [], next.Final);
+                stopLabel = $"旁停位{layBy.Site}";
+            }
+            else continue;
             if (occupiedEdges?.Overlaps(prefix.EdgeIds) == true) continue;
             var prefixResources = resourcesOf(prefix);
             if (prefixResources.Any(unavailable.Contains)) continue;
             if (prefixResources.Any(future.Contains)) continue;
-            var remainder = new AgvTransportRouteWindow(next.Index + 1, next.Path[cut], next.Destination,
-                next.Path.Skip(cut).ToArray(), next.EdgeIds.Skip(cut).ToArray(), [], next.Final);
             prefix = prefix with
             {
                 ResourceIds = prefixResources.Concat(retained ?? []).Distinct(StringComparer.OrdinalIgnoreCase)
@@ -69,7 +89,7 @@ public static class PartialWindowAdvance
             remainder = remainder with { ResourceIds = resourcesOf(remainder) };
             var result = windows.Take(nextIndex).Append(prefix).Append(remainder).Concat(windows.Skip(nextIndex + 1))
                 .Select((window, index) => window with { Index = index }).ToArray();
-            return new(result, $"分批路权：先申请至安全点{next.Path[cut]}（{cut}/{next.EdgeIds.Count}段），其余待占用方通过后再申请。", cut);
+            return new(result, $"分批路权：先申请至{stopLabel}（{cut}/{next.EdgeIds.Count}段），其余待占用方通过后再申请。", cut);
         }
         return new(null, "前方没有可用且不与占用方剩余路线冲突的安全点，保持整窗等待。");
     }

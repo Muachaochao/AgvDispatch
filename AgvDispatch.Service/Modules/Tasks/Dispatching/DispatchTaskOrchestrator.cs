@@ -655,7 +655,8 @@ public sealed partial class DispatchTaskOrchestrator(
                 if (_stepOptions.SimulationAppendRollingWindowWhileMoving &&
                     string.Equals(agvOptions?.TaskMapPreflightMode, "SimulationLocal", StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(agvOptions?.NavigationCommandMode, "SpecifiedPath", StringComparison.OrdinalIgnoreCase) &&
-                    preSendSafety is not null && task.Stage == DispatchTaskStage.GoingToPickup &&
+                    preSendSafety is not null &&
+                    task.Stage is DispatchTaskStage.GoingToPickup or DispatchTaskStage.GoingToDumper or DispatchTaskStage.ReturningEmptyBox &&
                     status.State == AgvTransportTaskState.GoingToDestination &&
                     status.VendorTaskId == task.VendorTaskId && status.VehicleId == task.VehicleId)
                     await TryPrepareMovingWindowAsync(task, cancellationToken);
@@ -841,6 +842,15 @@ public sealed partial class DispatchTaskOrchestrator(
             payload.Action is not null || payload.WindowIndex < 0 ||
             payload.WindowIndex >= payload.Windows.Count - 1 || TransportRouteWindows.IsLayByStop(payload.Destination))
             return;
+        if (task.Stage == DispatchTaskStage.ReturningEmptyBox && handshakeOptions?.Enabled == true)
+        {
+            if (handshakes is null) return;
+            var exitCheckpoint = await handshakes.GetAsync(task.TaskId, command.StepId, ct);
+            if (exitCheckpoint?.ContractVersion != HandshakeExecutionOptions.Version ||
+                exitCheckpoint.Phase != "ExitHandoverComplete" ||
+                exitCheckpoint.PendingSignal is not null)
+                return;
+        }
         var ids = AgvTransportSegmentIds.For(vendorId, payload.Path.Count);
         var active = robot.Tasks.Where(segment => segment.Status is 1 or 2 or 3).ToArray();
         if (!active.Any(segment => segment.Status == 2) ||
@@ -848,12 +858,39 @@ public sealed partial class DispatchTaskOrchestrator(
             return;
         var nextIndex = payload.WindowIndex + 1;
         var windows = KeepIssuedWindows(payload, TransportRouteWindows.NormalizeResources(payload.Windows, map), nextIndex);
+        var boundBay = await BoundWaitingBayAsync(task.TaskId, command.StepId, ct);
+        windows = AttachWaitingBay(windows, nextIndex, boundBay);
         var next = windows[nextIndex];
+        var occupiedEdges = routePlanner.GetVehicleOccupiedEdgeIds(map.Definition, next.Source, vehicleId);
+        var unavailableNow = await trafficResources.GetUnavailableResourceIdsAsync(task.TaskId, ct);
+        if (_stepOptions.RollingWindowMergeMaximumEdges > 0 && !next.Final &&
+            occupiedEdges is not null && !next.ResourceIds.Any(unavailableNow.Contains) &&
+            !occupiedEdges.Overlaps(next.EdgeIds))
+        {
+            var contested = string.Equals(_stepOptions.RollingWindowMergeMode, RollingWindowMergeModes.Uncontended,
+                    StringComparison.OrdinalIgnoreCase)
+                ? await trafficResources.GetOthersRemainingRouteResourceIdsAsync(task.TaskId, ct)
+                : null;
+            var own = next.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(boundBay)) own.Add(boundBay);
+            var mergeLimit = Math.Min(_stepOptions.RollingWindowMergeMaximumEdges,
+                _stepOptions.RollingWindowHardMaximumEdges > 0 ? _stepOptions.RollingWindowHardMaximumEdges : int.MaxValue);
+            var merge = TransportRouteWindows.MergeAhead(windows, nextIndex, mergeLimit,
+                map.Graph.FindRouteNode, map.Graph.Edges,
+                candidate => !candidate.ResourceIds.Any(unavailableNow.Contains) &&
+                    !occupiedEdges.Overlaps(candidate.EdgeIds) &&
+                    (contested is null || !candidate.ResourceIds.Any(id => !own.Contains(id) && contested.Contains(id))));
+            if (merge.Absorbed > 0)
+            {
+                windows = AttachWaitingBay(merge.Windows, nextIndex, boundBay);
+                next = windows[nextIndex];
+            }
+        }
         if (payload.Destination != next.Source || next.EdgeIds.Count == 0 ||
             next.EdgeIds.Count > (_stepOptions.RollingWindowHardMaximumEdges > 0
                 ? _stepOptions.RollingWindowHardMaximumEdges : _stepOptions.RollingWindowMaximumEdges) ||
-            routePlanner.GetVehicleOccupiedEdgeIds(map.Definition, next.Source, vehicleId).Overlaps(next.EdgeIds) ||
-            next.ResourceIds.Any((await trafficResources.GetUnavailableResourceIdsAsync(task.TaskId, ct)).Contains))
+            occupiedEdges is null || occupiedEdges.Overlaps(next.EdgeIds) ||
+            next.ResourceIds.Any(unavailableNow.Contains))
             return;
 
         var heldBefore = await trafficResources.GetStepHeldResourceIdsAsync(task.TaskId, command.StepId, ct);
@@ -989,9 +1026,9 @@ public sealed partial class DispatchTaskOrchestrator(
         var boundBay = await BoundWaitingBayAsync(task.TaskId, command.StepId, cancellationToken);
         windows = AttachWaitingBay(windows, nextIndex, boundBay);
         next = windows[nextIndex];
-        var layByReason = TransportRouteWindows.IsLayByStop(next.Destination) && boundBay is not null
-            ? "旁停位保留：原任务已绑定倒料候车位。" : null;
-        if (_stepOptions.RollingWindowMergeMaximumEdges > 0 && map is not null && boundBay is null &&
+        string? layByReason = null;
+        if (_stepOptions.RollingWindowMergeMaximumEdges > 0 && map is not null &&
+            (boundBay is null || task.Stage == DispatchTaskStage.GoingToDumper) &&
             !next.Final && occupiedEdges is not null)
         {
             // B07-R9: take the following free windows in one go instead of stopping at every boundary.
@@ -1003,6 +1040,7 @@ public sealed partial class DispatchTaskOrchestrator(
                     ? await trafficResources.GetOthersRemainingRouteResourceIdsAsync(task.TaskId, cancellationToken)
                     : null;
                 var own = next.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrWhiteSpace(boundBay)) own.Add(boundBay);
                 var keep = retained ?? [];
                 var currentMap = map;
                 string? rejection = null;
@@ -1023,7 +1061,7 @@ public sealed partial class DispatchTaskOrchestrator(
                     });
                 if (merge.Absorbed > 0)
                 {
-                    windows = merge.Windows;
+                    windows = AttachWaitingBay(merge.Windows, nextIndex, boundBay);
                     next = windows[nextIndex];
                     if (keep.Count > 0)
                     {
@@ -1042,6 +1080,8 @@ public sealed partial class DispatchTaskOrchestrator(
             else if (TransportRouteWindows.IsLayByStop(next.Destination))
                 layByReason = "旁停位保留：当前窗口的资源或车体净空不满足合并条件。";
         }
+        else if (TransportRouteWindows.IsLayByStop(next.Destination) && boundBay is not null)
+            layByReason = "旁停位保留：原任务已绑定倒料候车位。";
         if (_stepOptions.PartialWindowAcquisition && map is not null &&
             (boundBay is null || task.Stage == DispatchTaskStage.GoingToDumper))
         {
@@ -1055,7 +1095,7 @@ public sealed partial class DispatchTaskOrchestrator(
                     window => TransportRouteWindows.NormalizeResources([window], currentMap)[0].ResourceIds,
                     unavailableNow, holders,
                     site => (IReadOnlyCollection<string>?)currentMap.Graph.FindRouteNode(site)?.ResourceIds ?? [],
-                    retained, _stepOptions.PartialWindowMinimumEdges, occupiedEdges);
+                    retained, _stepOptions.PartialWindowMinimumEdges, occupiedEdges, currentMap.Graph.Edges);
                 if (decision.Windows is not null)
                 {
                     windows = AttachWaitingBay(decision.Windows, nextIndex, boundBay);

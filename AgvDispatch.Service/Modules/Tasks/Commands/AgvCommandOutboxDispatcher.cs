@@ -237,6 +237,7 @@ public sealed class AgvCommandOutboxDispatcher(
         AgvCommandOutboxItem command,
         CancellationToken cancellationToken)
     {
+        var appendWhileMoving = false;
         try
         {
             if (command.CommandType != AgvCommandType.Transport)
@@ -247,6 +248,7 @@ public sealed class AgvCommandOutboxDispatcher(
             var payload = JsonSerializer.Deserialize<AgvTransportCommandPayload>(
                 command.PayloadJson,
                 JsonOptions) ?? throw new InvalidOperationException("AGV命令负载为空。");
+            appendWhileMoving = payload.AppendWhileMoving;
 
             // StepId是跨重启不变的幂等键。适配器重试创建前必须按该编号查询已有厂家任务。
             if (journal != null) await journal.RecordAsync(command.TaskId, command.StepId, "AgvSendIntent", new { command, payload }, cancellationToken);
@@ -292,6 +294,10 @@ public sealed class AgvCommandOutboxDispatcher(
         catch (AgvPreSendDeferredException exception)
         {
             var delay = GetRetryDelay(command.AttemptCount);
+            if (appendWhileMoving)
+            {
+                delay = TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds, 300));
+            }
             await outbox.DeferBeforeSendAsync(
                 command.CommandId,
                 exception.Message,
