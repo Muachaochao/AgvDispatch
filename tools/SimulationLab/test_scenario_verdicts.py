@@ -167,6 +167,26 @@ class VerdictTests(unittest.TestCase):
         runtime.children['twin'] = ExitedChild()
         with self.assertRaisesRegex(RuntimeError, '子进程已退出'): fresh_device_state(runtime)
 
+    def test_device_observation_tolerates_transient_pause_under_accelerated_clock(self):
+        from simulation_clock import SimulationClock
+        clock = SimulationClock(rate=2.0, origin_seconds=time.time() - 50)
+        class Runtime:
+            abort = threading.Event()
+            children = {}
+            def __init__(self):
+                self.clock = clock
+                self.calls = 0
+            def device(self):
+                self.calls += 1
+                now = self.clock.time()
+                # First two samples are stale (12 business seconds old), third recovers at 8 business seconds old (4s wall at 2x)
+                return dict(time=now - 12 if self.calls < 3 else now - 8)
+        runtime = Runtime()
+        with patch.object(runtime.abort, 'wait'):
+            state = fresh_device_state(runtime, timeout=5)
+        self.assertEqual(runtime.calls, 3)
+        self.assertIsNotNone(state)
+
     def test_control_requires_fresh_applied_fields_and_sequence(self):
         controls = dict(sequence='new', plc=dict(readyDelaySeconds=3))
         state = dict(time=time.time(), simulationControl=dict(sequence='new', error=None, plc=dict(readyDelaySeconds=0)))

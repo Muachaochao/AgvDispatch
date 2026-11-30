@@ -293,10 +293,10 @@ def separation(a0, a1, b0, b1):
     return math.hypot(dx + vx * t, dy + vy * t)
 
 
-def control_applied(state, controls, vehicle=None, now=None):
+def control_applied(state, controls, vehicle=None, now=None, max_age=3):
     """A written input is not a device acknowledgement. Match the applied sequence and fields."""
     current = time.time() if now is None else now
-    if current - state.get('time', 0) > 3:
+    if current - state.get('time', 0) > max_age:
         return None
     observed = state.get('cars', {}).get(vehicle, {}).get('simulationControl', {}) if vehicle else state.get('simulationControl', {})
     if observed.get('sequence') != controls['sequence'] or observed.get('error'):
@@ -314,7 +314,12 @@ def fresh_device_state(runtime, timeout=5):
     monotonic = clock.monotonic if clock else time.monotonic
     time_now = clock.time if clock else time.time
     wait_business = clock.business_delay if clock else lambda value: value
-    deadline = monotonic() + timeout
+    rate = getattr(clock, 'rate', 1.0) if clock else 1.0
+    if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate < 1:
+        rate = 1.0
+    stamp_timeout = timeout * rate if timeout > 0 else timeout
+    wall_deadline = (time.monotonic() + max(float(timeout), 12.0)) if (clock is not None and timeout > 0) else None
+    deadline = monotonic() + stamp_timeout
     while True:
         if runtime.abort.is_set():
             raise InterruptedError('场景已中止，停止等待设备反馈。')
@@ -322,9 +327,10 @@ def fresh_device_state(runtime, timeout=5):
             raise RuntimeError('仿真子进程已退出，不能继续判定。')
         state = runtime.device()
         stamp = state.get('time', 0)
-        if type(stamp) in (int, float) and math.isfinite(stamp) and 0 <= time_now() - stamp <= timeout:
+        if type(stamp) in (int, float) and math.isfinite(stamp) and 0 <= time_now() - stamp <= stamp_timeout:
             return state
-        if monotonic() >= deadline:
+        expired = time.monotonic() >= wall_deadline if wall_deadline is not None else monotonic() >= deadline
+        if expired:
             raise RuntimeError('设备快照过期，不能继续判定。')
         runtime.abort.wait(wait_business(.1))
 
@@ -723,7 +729,8 @@ def execute(runtime, request):
         checks.append(dict(name=name, status='passed' if passed else 'failed', detail=detail))
         if not passed: raise RuntimeError(name + '：' + str(detail))
     def control_applied_now(state, controls, vehicle=None):
-        return control_applied(state, controls, vehicle, now=runtime.clock.time())
+        rate = getattr(runtime.clock, 'rate', 1.0)
+        return control_applied(state, controls, vehicle, now=runtime.clock.time(), max_age=3 * max(1.0, rate))
     def create(station, vehicle, trigger=True):
         if trigger:
             write(runtime.root / 'device-input.json', dict(sequence=uuid.uuid4().hex, call=station))
