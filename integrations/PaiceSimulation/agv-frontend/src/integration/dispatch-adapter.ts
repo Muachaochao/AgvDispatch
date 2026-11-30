@@ -144,9 +144,10 @@ export interface DispatchWaitState {
   request?: DispatchWaitRequest;
 }
 
-export function dispatchWaitSnapshotFresh(snapshot: DispatchWaitSnapshot | null, now: number) {
-  const age = now - Date.parse(snapshot?.traffic?.capturedAt ?? "");
-  return snapshot?.connected === true && age >= -1000 && age < 10000;
+export function dispatchWaitSnapshotFresh(snapshot: DispatchWaitSnapshot | null, receivedAt: number, now: number) {
+  const age = now - receivedAt;
+  return snapshot?.connected === true && Number.isFinite(Date.parse(snapshot.traffic?.capturedAt ?? ""))
+    && receivedAt > 0 && age >= 0 && age < 10000;
 }
 
 export function isReferenceRoute(request: Pick<DispatchWaitRequest, "waitingCategory" | "reason">) {
@@ -603,10 +604,17 @@ export function dispatchSceneMap(definition: SourceMap): RoadNetPayload {
       type: nodeType(n.type),
     }));
   const byId = new Map(nodes.map((n) => [n.id, n]));
+  const laneKey = (edge: SourceEdge, reverse = false) => JSON.stringify([
+    reverse ? edge.to : edge.from, reverse ? edge.from : edge.to,
+    edge.distance, edge.speedLimit, [...(edge.resourceIds ?? [])].sort(),
+  ]);
+  const straightLanes = new Set(definition.edges
+    .filter(edge => edge.enabled !== false && (edge.geometryKind ?? "Line") === "Line" && !edge.controlPoints?.length)
+    .map(edge => laneKey(edge)));
   const edges = definition.edges.flatMap((e, i) => {
     const a = byId.get(e.from),
       b = byId.get(e.to);
-    if (!a || !b) return [];
+    if (!a || !b || e.enabled === false) return [];
     return [
       {
         id: e.id ?? String(i),
@@ -615,7 +623,8 @@ export function dispatchSceneMap(definition: SourceMap): RoadNetPayload {
         length: e.distance ?? 0,
         speed: e.speedLimit ?? 0,
         capacity: 1,
-        direction: e.bidirectional
+        direction: e.bidirectional || (e.from !== e.to && (e.geometryKind ?? "Line") === "Line" &&
+          !e.controlPoints?.length && straightLanes.has(laneKey(e, true)))
           ? ("TWO_WAY" as const)
           : ("ONE_WAY" as const),
         points: sampleDispatchEdge(a, b, e),

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import SimulationWorkshopMap from "@/components/SimulationWorkshopMap.vue";
 import { dispatchSceneMap, type DispatchCar, type Point, type SourceMap } from "@/integration/dispatch-adapter";
-import { dispatchRead } from "@/integration/dispatch-api";
+import { dispatchRead, reportReadTimeoutMs } from "@/integration/dispatch-api";
 
 import { previewNodePositions } from "@/integration/map-navigation";
 import ReplayEvidence from "@main-web/components/ReplayEvidence.vue";
@@ -236,7 +236,7 @@ async function load() {
   error.value = "";
   try {
     const result = await dispatchRead<DispatchReplay>(
-      `/api/simulation/replay?id=${encodeURIComponent(props.reportId)}`, lifetime.signal,
+      `/api/simulation/replay?id=${encodeURIComponent(props.reportId)}`, lifetime.signal, undefined, reportReadTimeoutMs,
     );
     if (!lifetime.signal.aborted) {
       replay.value = result;
@@ -259,7 +259,12 @@ async function load() {
       focusInitialVehicle(result.timeline[frameIndex.value]);
     }
   } catch (reason) {
-    if (!lifetime.signal.aborted) error.value = reason instanceof Error ? reason.message : String(reason);
+    if (!lifetime.signal.aborted) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      error.value = /^timeout of \d+ms exceeded$/i.test(message)
+        ? '读取回放时间轴超时，请稍后点击“载入时间轴”重试。'
+        : message;
+    }
   } finally {
     loading.value = false;
   }

@@ -282,6 +282,11 @@ function showNodeLabel(node: NetNode) {
 }
 
 function showEdgeLabel(edge: NetEdge) {
+  if (props.previewOnly && denseGraph.value) {
+    if (hover.value?.kind === 'edge') return hover.value.id === edge.id
+    return (selectedEdgeIds.value.length === 1 && selectedEdgeIds.value[0] === edge.id) ||
+      (searchHitEdgeIds.value.size === 1 && searchHitEdgeIds.value.has(edge.id))
+  }
   if (!denseGraph.value) return true
   return (
     selectedEdgeIds.value.includes(edge.id) ||
@@ -371,7 +376,7 @@ const hoverInfo = computed(() => {
   const edge = edges.value.find((e) => e.id === hover.value!.id)
   if (!edge) return null
   return {
-    title: `${edge.id} · ${edge.from} → ${edge.to}`,
+    title: `${edge.id} · ${edge.from} ${edge.direction === 'ONE_WAY' ? '→' : '↔'} ${edge.to}`,
     rows: [
       `长度：${edge.length.toFixed(1)} m`,
       `方向：${edge.direction === 'ONE_WAY' ? '单向' : '双向'}`,
@@ -398,8 +403,10 @@ const searchHitEdgeIds = computed(
 )
 const searchLabel = computed(() => {
   if (!searchQuery.value.trim()) return '查找'
-  if (searchResults.value.length === 0) return '0'
-  return `${searchIndex.value + 1}/${searchResults.value.length}`
+  const resultCount = searchResults.value.length
+  if (resultCount === 0) return '0'
+  const currentMatch = Math.max(0, searchIndex.value - 1) % resultCount + 1
+  return `${currentMatch}/${resultCount}`
 })
 
 const miniWidth = 140
@@ -2571,7 +2578,7 @@ defineExpose({
                 fill="#7a8aa3"
                 pointer-events="none"
               >
-                {{ edgeDisplayId(edge.id) }} · {{ edge.length }}m
+                {{ edgeDisplayId(edge.id) }} · {{ edge.length.toFixed(2) }} m
               </text>
             </g>
 

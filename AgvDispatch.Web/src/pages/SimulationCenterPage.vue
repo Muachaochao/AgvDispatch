@@ -3010,10 +3010,11 @@ onUnmounted(() => { disposed = true; controller?.abort(); cancelReplayExport(); 
 .sim-kpi.kpi-averageWait{--kpi-accent:var(--ui-info,#a78bfa)}
 .sim-kpi.kpi-scenario{--kpi-accent:#60a5fa}
 .sim-kpi.tone-idle::before{opacity:.35;box-shadow:none}
-.sim-kpi.tone-waiting>b{color:var(--ui-warning,#fbbf24)}
+.sim-kpi.tone-waiting>b{color:var(--ui-text,#182337)}
 .sim-kpi.tone-waiting{border-color:color-mix(in srgb,var(--ui-warning,#fbbf24) 40%,var(--ui-line,#1e3350))}
 .sim-kpi-progress{display:block;height:4px;margin-top:6px;border-radius:99px;background:var(--ui-line,#1e3350);overflow:hidden}
 .sim-kpi-progress em{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#22d3ee,#60a5fa);box-shadow:0 0 8px rgba(34,211,238,.6)}
+.sim-kpi{background:var(--ui-panel-bg,var(--ui-surface,var(--el-bg-color,#fff)))}
 .overview-status-title b{white-space:normal!important;overflow-wrap:anywhere}
 .overview-next-action{width:100%;min-width:0;white-space:normal}
 .vehicle-story-list article{position:relative;border-radius:9px;border-left-color:var(--story-color,#7e91a8)!important;background:linear-gradient(90deg,color-mix(in srgb,var(--story-color,#7e91a8) 9%,transparent),transparent 60%),var(--ui-surface,#0a1728);transition:border-color .15s,background .15s}
