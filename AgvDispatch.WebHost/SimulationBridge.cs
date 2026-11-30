@@ -14,8 +14,8 @@ public sealed class SimulationBridge : IAsyncDisposable
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly HttpClient client;
     private readonly string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-    private readonly string? root, artifacts, python, controller;
-    private readonly bool autoDiscoverLatest;
+    private readonly string? root, artifacts, python, controller, workspace;
+    private readonly bool autoDiscoverLatest, appendRollingWindowWhileMoving;
     private readonly int port;
     private Process? process;
     private bool disposed;
@@ -40,7 +40,11 @@ public sealed class SimulationBridge : IAsyncDisposable
             tool.Parent?.Name.Equals("tools", StringComparison.OrdinalIgnoreCase) != true)
             throw new ArgumentException("仿真控制器必须是工程tools/SimulationLab/controller.py。");
         autoDiscoverLatest = configuration.GetValue("Web:Simulation:AutoDiscoverLatest", false);
-        var expectedArtifacts = Path.GetFullPath(Path.Combine(tool.Parent.Parent!.FullName, "artifacts"));
+        workspace = configuration["Web:Simulation:WorkspacePath"] is null
+            ? tool.Parent.Parent!.FullName
+            : RequiredAbsolute(configuration, "WorkspacePath");
+        appendRollingWindowWhileMoving = configuration.GetValue("Web:Simulation:AppendRollingWindowWhileMoving", false);
+        var expectedArtifacts = Path.GetFullPath(Path.Combine(workspace, "artifacts"));
         if (autoDiscoverLatest)
         {
             artifacts = RequiredAbsolute(configuration, "ArtifactsPath");
@@ -58,7 +62,7 @@ public sealed class SimulationBridge : IAsyncDisposable
             ValidateRoot(root, artifacts);
         }
         // Resolve lexical containment above and reject junction/symlink redirection in existing ancestors.
-        foreach (var path in new[] { root, artifacts, controller, python }.Where(value => value is not null).Cast<string>())
+        foreach (var path in new[] { root, artifacts, controller, python, workspace }.Where(value => value is not null).Cast<string>())
             RejectReparseAncestors(path);
         client.BaseAddress = new Uri($"http://127.0.0.1:{port}");
         client.DefaultRequestHeaders.Add("X-Simulation-Token", token);
@@ -254,6 +258,8 @@ public sealed class SimulationBridge : IAsyncDisposable
         foreach (var value in new[] { controller!, "--root", activeRoot, "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture) })
             info.ArgumentList.Add(value);
         info.Environment["AGV_SIMULATION_TOKEN"] = token;
+        info.Environment["AGV_SIMULATION_WORKSPACE"] = workspace!;
+        info.Environment["AGV_SIMULATION_APPEND_ROLLING_WINDOW"] = appendRollingWindowWhileMoving ? "1" : "0";
         diagnostics.Clear();
         process = new Process { StartInfo = info };
         process.OutputDataReceived += CaptureOutput;

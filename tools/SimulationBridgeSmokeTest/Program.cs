@@ -34,7 +34,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200);self.send_header('Content-Type','application/zip')
             self.send_header('Content-Disposition','attachment; filename="evidence.zip"')
             self.end_headers();self.wfile.write(body);return
-        body=json.dumps(dict(enabled=True,pid=os.getpid(),path=self.path)).encode()
+        body=json.dumps(dict(enabled=True,pid=os.getpid(),path=self.path,workspace=os.environ['AGV_SIMULATION_WORKSPACE'],movingAppend=os.environ['AGV_SIMULATION_APPEND_ROLLING_WINDOW'])).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body)
     def do_POST(self):
         if self.headers.get('X-Simulation-Token') != token:
@@ -99,6 +99,20 @@ invalid = Values(Port()); invalid["Web:Simulation:PythonPath"] = "python";
 await Reject(invalid, "reject relative interpreter command");
 invalid = Values(Port()); invalid["Web:Simulation:ControllerPath"] = Path.Combine(temporary, "arbitrary.py");
 await Reject(invalid, "reject missing or arbitrary controller file");
+var dataWorkspace = Path.Combine(temporary, "separate-workspace");
+var separateRoot = Path.Combine(dataWorkspace, "artifacts", "web-single-vehicle-separate");
+Directory.CreateDirectory(separateRoot);
+var separate = Values(Port());
+separate["Web:Simulation:Root"] = separateRoot;
+await Reject(separate, "reject separate data root without explicit workspace");
+separate["Web:Simulation:WorkspacePath"] = dataWorkspace;
+separate["Web:Simulation:AppendRollingWindowWhileMoving"] = "true";
+await using (var separateBridge = new SimulationBridge(Config(separate)))
+{
+    var status = await Execute(await separateBridge.ForwardAsync(HttpMethod.Get, "/status", null, default));
+    Check(status.GetProperty("workspace").GetString() == dataWorkspace &&
+        status.GetProperty("movingAppend").GetString() == "1", "pass explicit workspace and opt-in to the owned simulation controller");
+}
 using (var listener = new TcpListener(IPAddress.Loopback, 0))
 {
     listener.Start();
@@ -116,6 +130,7 @@ await using (var bridge = new SimulationBridge(Config(Values(freePort))))
     var status = await Execute(await bridge.ForwardAsync(HttpMethod.Get, "/status", null, timeout.Token));
     ownedPid = status.GetProperty("pid").GetInt32();
     Check(status.GetProperty("enabled").GetBoolean() && ownedPid != Environment.ProcessId, "launch owned hidden controller and authenticate status");
+    Check(status.GetProperty("movingAppend").GetString() == "0", "moving append stays off without explicit opt-in");
     using var raw = new HttpClient();
     using var unauthenticated = await raw.GetAsync($"http://127.0.0.1:{freePort}/status");
     Check(unauthenticated.StatusCode == HttpStatusCode.Forbidden, "controller rejects requests lacking private token");
