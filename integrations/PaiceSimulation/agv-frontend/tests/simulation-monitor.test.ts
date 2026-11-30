@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { callPresentation, resourceLocations, resourceRows, vehicleTaskKind, routeTarget, trafficWaitRows, runTiming } from '../src/integration/simulation-monitor.ts'
+import { callPresentation, resourceLocations, resourceRows, vehicleTaskKind, routeTarget, trafficWaitEmptyText, trafficWaitRows, runTiming } from '../src/integration/simulation-monitor.ts'
+
+test('traffic waiting distinguishes a valid empty snapshot from unreadable or stopped instances', () => {
+  assert.equal(trafficWaitEmptyText(true, true, false), '当前没有路权等待或候车诊断')
+  assert.equal(trafficWaitEmptyText(true, false, false), '正在读取路权快照')
+  assert.equal(trafficWaitEmptyText(true, false, true), '路权快照暂不可用，正在重试')
+  assert.equal(trafficWaitEmptyText(false, false, true), '仿真实例未运行')
+})
 import * as monitor from '../src/integration/simulation-monitor.ts'
 
 test('shows formal charging evidence after docking and preserves business during a pending charge', () => {

@@ -180,6 +180,12 @@ export function trafficWaitDetails(request: DispatchWaitRequest, now: number) {
   }
 }
 
+export function trafficWaitEmptyText(running: boolean, fresh: boolean, unavailable: boolean) {
+  if (!running) return '仿真实例未运行'
+  if (fresh) return '当前没有路权等待或候车诊断'
+  return unavailable ? '路权快照暂不可用，正在重试' : '正在读取路权快照'
+}
+
 export function trafficWaitRows(requests: readonly DispatchWaitRequest[], now: number) {
   return requests.filter(request => request.state === 'Waiting' && request.waitingCategory !== 'Equipment')
     .map(request => trafficWaitDetails(request, now))

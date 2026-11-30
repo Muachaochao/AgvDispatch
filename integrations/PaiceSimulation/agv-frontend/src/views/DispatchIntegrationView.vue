@@ -62,7 +62,7 @@ import {
 import {
   briefReason, businessStepLabel, businessStepNames as stepNames, callPresentation, chargingPresentation,
   elapsedLabel, resourceLocations, resourceRows, routeTarget, secondsSince,
-  runTiming, summarizeWait, trafficWaitDetails, trafficWaitRows, vehicleTaskKind,
+  runTiming, summarizeWait, trafficWaitDetails, trafficWaitEmptyText, trafficWaitRows, vehicleTaskKind,
 } from "@/integration/simulation-monitor";
 import {
   mainDispatchStationId,
@@ -83,7 +83,7 @@ const resourceEvents = shallowRef<DispatchTrafficEvent[]>([]);
 const resourceEvidenceStatus = ref("");
 const resourceIndex = computed(() => resourceLocations(status.value?.map, resources.value));
 const filteredResources = computed(() => resourceRows(
-  resources.value, waitFresh.value ? monitor.value?.traffic?.requests ?? [] : [],
+  waitFresh.value ? resources.value : [], waitFresh.value ? monitor.value?.traffic?.requests ?? [] : [],
   resourceIndex.value, resourceQuery.value, showAllResources.value,
 ));
 const resourcePageCount = computed(() =>
@@ -148,6 +148,8 @@ const clock = ref(Date.now());
 const clockTimer = setInterval(() => (clock.value = Date.now()), 1000);
 const monitorReceivedAt = ref(0);
 const monitorRefreshFailed = ref(false);
+let monitorPending = false;
+let monitorRequestedAt = 0;
 const businessNow = computed(() => {
   const deviceTime = status.value?.device?.time;
   return typeof deviceTime === "number" && Number.isFinite(deviceTime)
@@ -166,6 +168,10 @@ const section = defineModel<DispatchSection>({ required: true });
 const props = defineProps<{ taskId?: string }>();
 const waitFresh = computed(() => status.value?.running === true &&
   dispatchWaitSnapshotFresh(monitor.value, monitorReceivedAt.value, clock.value));
+const roadWaitEmpty = computed(() => trafficWaitEmptyText(
+  status.value?.running === true, waitFresh.value,
+  monitorRefreshFailed.value || monitorReceivedAt.value > 0 || !connected.value,
+));
 const waitRefreshNotice = computed(() => {
   if (!waitFresh.value || (!monitorRefreshFailed.value && connected.value)) return "";
   return `上次更新 ${new Date(monitorReceivedAt.value).toLocaleTimeString()}，正在重试`;
@@ -317,7 +323,7 @@ const highlightedBoundary = computed(() => {
   const resource = resourceIndex.value.get(selectedResourceId.value);
   return resource?.edgeIds.length ? undefined : resource?.boundary;
 });
-const selectedResource = computed(() => resources.value.find(row => row.resourceId === selectedResourceId.value));
+const selectedResource = computed(() => waitFresh.value ? resources.value.find(row => row.resourceId === selectedResourceId.value) : undefined);
 const selectedResourceWaits = computed(() => waitFresh.value ? (monitor.value?.traffic?.requests ?? []).filter(request =>
   !isReferenceRoute(request) && (request.resourceIds?.includes(selectedResourceId.value)
   || request.blockers?.some(blocker => blocker.resourceId === selectedResourceId.value))) : []);
@@ -679,6 +685,8 @@ async function poll() {
     status.value = { ...status.value!, ...live, chargingSessions: live.chargingSessions ?? null };
     observedAt.value = Date.now();
     connected.value = true;
+    if (section.value === "monitor" && live.running && !monitorPending && Date.now() - monitorRequestedAt >= 3000)
+      void pollTraffic(live.rootName, revision);
     if (!detailPolling) void pollDetails(live, revision);
   } catch (e) {
     if (!disposed && revision === actionRevision) {
@@ -687,6 +695,27 @@ async function poll() {
     }
   } finally {
     if (!disposed) timer = setTimeout(poll, 1000);
+  }
+}
+async function pollTraffic(root: DispatchStatus["rootName"], revision: number) {
+  monitorPending = true;
+  monitorRequestedAt = Date.now();
+  const current = () => !disposed && revision === actionRevision && status.value?.rootName === root && status.value?.running;
+  try {
+    const snapshot = await dispatchRead<DispatchMonitor>("/api/simulation/monitor", pageAbort.signal);
+    if (!current()) return;
+    if (!snapshot.connected || !Number.isFinite(Date.parse(snapshot.traffic?.capturedAt ?? ""))) {
+      monitorRefreshFailed.value = true;
+      return;
+    }
+    monitor.value = snapshot;
+    resources.value = snapshot.resources ?? [];
+    monitorReceivedAt.value = clock.value = Date.now();
+    monitorRefreshFailed.value = false;
+  } catch {
+    if (current()) monitorRefreshFailed.value = true;
+  } finally {
+    monitorPending = false;
   }
 }
 async function pollDetails(live: DispatchStatus, revision: number) {
@@ -732,45 +761,17 @@ async function pollDetails(live: DispatchStatus, revision: number) {
     }
     if (section.value !== 'monitor') return;
     const shouldReadDetails = taskPollCounter++ % 3 === 0 && (next.running === true || tasks.value.length === 0);
-    const results = shouldReadDetails
-      ? await Promise.allSettled([
-          dispatchRead<{ items: TaskRow[] }>(
-            "/api/simulation/tasks?page=1&pageSize=200",
-            pageAbort.signal,
-          ),
-          next.running ? dispatchRead<DispatchMonitor>(
-            "/api/simulation/monitor",
-            pageAbort.signal,
-          ) : Promise.resolve(null),
-        ])
-      : [];
+    const taskResult = shouldReadDetails
+      ? await dispatchRead<{ items: TaskRow[] }>("/api/simulation/tasks?page=1&pageSize=200", pageAbort.signal)
+      : null;
     if (!sameInstance()) return;
-    if (results[0]?.status === "fulfilled")
-      tasks.value = results[0].value.items ?? [];
-    if (results[1]?.status === "fulfilled") {
-      const snapshot = results[1].value;
-      if (snapshot?.connected && Number.isFinite(Date.parse(snapshot.traffic?.capturedAt ?? ""))) {
-        monitor.value = snapshot;
-        resources.value = snapshot.resources ?? [];
-        monitorReceivedAt.value = clock.value = Date.now();
-        monitorRefreshFailed.value = false;
-      } else {
-        monitorRefreshFailed.value = true;
-      }
-    } else if (results[1]?.status === "rejected") {
-      monitorRefreshFailed.value = true;
-    }
+    if (taskResult) tasks.value = taskResult.items ?? [];
     if (!next.running) {
       monitor.value = null;
       resources.value = [];
       monitorReceivedAt.value = 0;
       monitorRefreshFailed.value = false;
     }
-    const failures = results.filter(
-      (r) => r.status === "rejected",
-    ) as PromiseRejectedResult[];
-    if (failures.length)
-      error.value = failures.map((r) => String(r.reason)).join(" · ");
     const automaticTask = props.taskId ?? (next.running ? status.value?.scenario?.callRows?.find(row => row.status === "active" && row.vehicleId)?.taskId : undefined)
       ?? tasks.value.find(task => task.vehicleId && !["Completed", "Cancelled", "Faulted"].includes(task.stage))?.taskId
       ?? (tasks.value.length === 1 ? tasks.value[0]?.taskId : undefined);
@@ -954,6 +955,7 @@ watch(
     monitor.value = null;
     monitorReceivedAt.value = 0;
     monitorRefreshFailed.value = false;
+    monitorRequestedAt = 0;
     taskPollCounter = 0;
   },
 );
@@ -1499,7 +1501,8 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <p v-if="!waitFresh" class="muted">占用与等待快照暂不可用。</p>
-        <el-table v-if="trafficView === 'requests'" :data="waitingApplications" row-key="key" size="small" empty-text="当前没有路权等待或候车诊断">
+        <p v-if="waitRefreshNotice" class="muted">{{ waitRefreshNotice }}。</p>
+        <el-table v-if="trafficView === 'requests'" :data="waitingApplications" row-key="key" size="small" :empty-text="roadWaitEmpty">
           <el-table-column type="expand">
             <template #default="{ row }">
               <div class="resource-detail">
@@ -1540,7 +1543,7 @@ onBeforeUnmount(() => {
             {{ row.blockingSeconds !== null ? elapsedLabel(row.blockingSeconds) : '—' }}
           </template></el-table-column>
         </el-table>
-        <el-table v-else :data="visibleResources" row-key="resourceId" size="small" empty-text="当前筛选下没有交通资源">
+        <el-table v-else :data="visibleResources" row-key="resourceId" size="small" :empty-text="waitFresh ? '当前筛选下没有交通资源' : roadWaitEmpty">
           <el-table-column label="资源" min-width="195"><template #default="{ row }">
             <el-button link type="primary" @click="inspectResource(row.resourceId)">{{ row.label }}</el-button>
           </template></el-table-column>
