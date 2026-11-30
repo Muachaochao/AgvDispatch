@@ -58,7 +58,7 @@ internal static class WebDailyLaunchSettings
         if (simulation.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("simulation must be a JSON object.");
 
-        HashSet<string> known = ["enabled", "autoDiscoverLatest", "artifactsPath", "root", "pythonPath", "controllerPath", "port"];
+        HashSet<string> known = ["enabled", "autoDiscoverLatest", "artifactsPath", "root", "pythonPath", "controllerPath", "port", "workspacePath", "appendRollingWindowWhileMoving"];
         if (simulation.EnumerateObject().Any(property => !known.Contains(property.Name)))
             throw new InvalidDataException("simulation contains an unknown setting.");
         var enabled = simulation.TryGetProperty("enabled", out var enabledValue) && enabledValue.ValueKind == JsonValueKind.True;
@@ -94,6 +94,14 @@ internal static class WebDailyLaunchSettings
             $"--Web:Simulation:ControllerPath={controller}",
             $"--Web:Simulation:Port={port}"
         };
+        if (simulation.TryGetProperty("workspacePath", out _))
+            result.Add($"--Web:Simulation:WorkspacePath={RequiredPath("workspacePath")}");
+        if (simulation.TryGetProperty("appendRollingWindowWhileMoving", out var movingAppend))
+        {
+            if (movingAppend.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new InvalidDataException("simulation.appendRollingWindowWhileMoving must be a boolean.");
+            result.Add($"--Web:Simulation:AppendRollingWindowWhileMoving={movingAppend.GetBoolean()}");
+        }
         if (autoDiscover)
         {
             result.Add("--Web:Simulation:AutoDiscoverLatest=true");
