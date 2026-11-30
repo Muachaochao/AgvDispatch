@@ -36,11 +36,11 @@ async Task ExpectHold(Func<Task> action, string name)
     const string stepId = "STEP-WINDOW-CHAIN";
     const string vehicleId = "AGV-1";
     var now = DateTimeOffset.UtcNow;
-    string Payload(int index, string? previous) => JsonSerializer.Serialize(new AgvTransportCommandPayload(
+    string Payload(int index, string? previous, int windowCount = 3) => JsonSerializer.Serialize(new AgvTransportCommandPayload(
         $"{stepId}-W{index + 1:D2}", vehicleId, index == 0 ? "LM39" : "LM40",
         index == 0 ? "LM40" : "LM1", index == 0 ? ["LM39", "LM40"] : ["LM40", "LM1"], null)
     {
-        BusinessStepId = stepId, WindowIndex = index, WindowCount = 3,
+        BusinessStepId = stepId, WindowIndex = index, WindowCount = windowCount,
         PreviousVendorTaskId = previous
     });
     var first = new AgvCommandOutboxEntity
@@ -69,6 +69,27 @@ async Task ExpectHold(Func<Task> action, string name)
     try { method.Invoke(null, [new[] { first, future }, proof]); }
     catch (TargetInvocationException exception) when (exception.InnerException is InvalidOperationException) { refused = true; }
     Check(refused, "返程出区校验仍拒绝已开始发送或待重试的未来窗口");
+
+    var mergedFirst = new AgvCommandOutboxEntity
+    {
+        CommandId = "CMD-M01", TaskId = taskId, StepId = stepId, VehicleId = vehicleId,
+        Status = (int)AgvCommandStatus.Sent, SentAt = now.UtcDateTime,
+        VendorCommandId = $"{stepId}-W01", PayloadJson = Payload(0, null, 5)
+    };
+    var mergedSecond = new AgvCommandOutboxEntity
+    {
+        CommandId = "CMD-M02", TaskId = taskId, StepId = stepId, VehicleId = vehicleId,
+        Status = (int)AgvCommandStatus.Sent, SentAt = now.AddSeconds(1).UtcDateTime,
+        VendorCommandId = $"{stepId}-W02", PayloadJson = Payload(1, $"{stepId}-W01", 3)
+    };
+    var mergedProof = proof with { VendorTaskId = $"{stepId}-W02" };
+    var mergedAccepted = (AgvCommandOutboxEntity)method.Invoke(null, [new[] { mergedFirst, mergedSecond }, mergedProof])!;
+    Check(mergedAccepted.CommandId == mergedSecond.CommandId, "返程出区校验接受前瞻合并后窗口总数递减的续窗命令链");
+    mergedSecond.PayloadJson = Payload(1, $"{stepId}-W01", 6);
+    var expandedRefused = false;
+    try { method.Invoke(null, [new[] { mergedFirst, mergedSecond }, mergedProof]); }
+    catch (TargetInvocationException exception) when (exception.InnerException is InvalidOperationException) { expandedRefused = true; }
+    Check(expandedRefused, "返程出区校验拒绝窗口总数异常增大的命令链");
 }
 
 await EndpointAliasChecks.RunAsync(Check);

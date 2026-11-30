@@ -45,6 +45,41 @@ public sealed partial class TrafficResourceManager
             if (step is null || !TransportStepTypes.Contains(step.StepType) ||
                 step.Status != (int)DispatchTaskStepStatus.Executing || string.IsNullOrWhiteSpace(step.VendorTaskId))
             {
+                if (step is null &&
+                    group.Key.TaskId.StartsWith("CHARGE-", StringComparison.Ordinal) &&
+                    (group.Key.OwnerStepId.EndsWith("-LOCK", StringComparison.Ordinal) ||
+                     group.Key.OwnerStepId.EndsWith("-EXIT", StringComparison.Ordinal) ||
+                     group.Key.OwnerStepId.EndsWith("-RETURN", StringComparison.Ordinal) ||
+                     group.Key.OwnerStepId.EndsWith("-WAIT", StringComparison.Ordinal)))
+                {
+                    var chargeRequest = await database.Queryable<TrafficRequestEntity>()
+                        .Where(item => item.StepId == group.Key.OwnerStepId).FirstAsync(cancellationToken);
+                    if (chargeRequest is not null &&
+                        !string.IsNullOrWhiteSpace(chargeRequest.Destination) &&
+                        !string.IsNullOrWhiteSpace(chargeRequest.ResourceIds))
+                    {
+                        try
+                        {
+                            var chargeResources = new HashSet<string>(
+                                JsonSerializer.Deserialize<string[]>(chargeRequest.ResourceIds) ?? [],
+                                StringComparer.OrdinalIgnoreCase);
+                            var sessionLeases = await database.Queryable<TrafficResourceLeaseEntity>()
+                                .Where(lease => lease.TaskId == group.Key.TaskId)
+                                .ToListAsync(cancellationToken);
+                            foreach (var sessionLease in sessionLeases)
+                                chargeResources.Add(sessionLease.ResourceId);
+                            if (chargeResources.Count > 0)
+                            {
+                                holders.Add(new(group.Key.VehicleId ?? "", group.Key.TaskId, group.Key.OwnerStepId, true,
+                                    blocked, chargeResources.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
+                                    chargeRequest.Destination,
+                                    "占用方处于充电导航，已读取其当前充电路线及目标停靠点。"));
+                                continue;
+                            }
+                        }
+                        catch (JsonException) { }
+                    }
+                }
                 holders.Add(Unknown("占用方不是执行中的运输步骤（充电、人工、停车或收尾占用）。"));
                 continue;
             }

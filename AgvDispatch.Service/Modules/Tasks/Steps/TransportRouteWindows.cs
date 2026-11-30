@@ -179,9 +179,9 @@ public static class TransportRouteWindows
             route, options.RollingWindowHardMaximumEdges, skipOversizedCandidate);
     }
 
-    private sealed record LayByStop(string Anchor, string Site, string EntryEdge, string ExitEdge);
+    internal sealed record LayByStop(string Anchor, string Site, string EntryEdge, string ExitEdge);
 
-    private static IReadOnlyDictionary<string, LayByStop> FindLayBys(
+    internal static IReadOnlyDictionary<string, LayByStop> FindLayBys(
         Func<string, MapNode?> findNode, IReadOnlyDictionary<string, MapEdge> edges)
     {
         var result = new Dictionary<string, LayByStop>(StringComparer.OrdinalIgnoreCase);

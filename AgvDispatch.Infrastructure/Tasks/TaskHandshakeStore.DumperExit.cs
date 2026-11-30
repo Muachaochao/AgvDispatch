@@ -167,7 +167,9 @@ public sealed partial class TaskHandshakeStore
 
         var currentIndex = current[0].Payload.WindowIndex;
         var windowCount = current[0].Payload.WindowCount;
-        if (parsed.Any(item => item.Payload.WindowCount != windowCount))
+        if (parsed.Any(item => item.Payload.WindowIndex < currentIndex
+                ? item.Payload.WindowCount < windowCount
+                : item.Payload.WindowCount > windowCount))
             throw new InvalidOperationException("返程多窗口命令链声明的窗口数量不一致。");
 
         var sentByIndex = new Dictionary<int, (AgvCommandOutboxEntity Command, AgvTransportCommandPayload Payload)>();
@@ -185,6 +187,8 @@ public sealed partial class TaskHandshakeStore
                 throw new InvalidOperationException("返程窗口的厂家任务身份与持久化载荷不一致。");
             if (index > 0 && sent.Payload.PreviousVendorTaskId != sentByIndex[index - 1].Command.VendorCommandId)
                 throw new InvalidOperationException("返程多窗口命令链的前序命令关联断开。");
+            if (index > 0 && sent.Payload.WindowCount > sentByIndex[index - 1].Payload.WindowCount)
+                throw new InvalidOperationException("返程多窗口命令链声明的窗口数量不一致。");
         }
 
         // Future rolling windows are intentionally prepared but not sent until the
