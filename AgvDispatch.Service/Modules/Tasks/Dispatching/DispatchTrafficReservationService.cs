@@ -55,10 +55,10 @@ public sealed class DispatchTrafficReservationService(ITrafficResourceManager re
 
     internal async Task<(TrafficReservationResult Reservation, IReadOnlyList<AgvTransportRouteWindow> Windows)> AcquireFirstWindowAsync(
         TrafficRouteObservation original, IReadOnlyList<AgvTransportRouteWindow> windows, ActiveMapRuntimeSnapshot? map,
-        DispatchTaskStepOptions options, IRoutePlanner planner, CancellationToken ct)
+        DispatchTaskStepOptions options, IRoutePlanner planner, CancellationToken ct, string? retainedResource = null)
     {
         var choice = await TransportRouteWindows.MergeFirstLayByAsync(windows, map, options, planner, resources,
-            original.TaskId, original.VehicleId, ct);
+            original.TaskId, original.VehicleId, ct, retainedResource);
         if (!ReferenceEquals(choice.Windows, windows))
         {
             var first = choice.Windows[0];

@@ -503,23 +503,16 @@ public sealed class DispatchTaskStepCoordinator(
         var reservation = new TrafficReservationResult(true);
         if (selectedWindows is null)
         {
-            if (string.IsNullOrWhiteSpace(retainedWaitingResource))
+            var grant = await _trafficLayer.AcquireFirstWindowAsync(observation, windows,
+                planningMap, options, routePlanner, cancellationToken, retainedWaitingResource);
+            reservation = grant.Reservation;
+            windows = grant.Windows;
+            firstWindow = windows[0];
+            observation = observation with
             {
-                var grant = await _trafficLayer.AcquireFirstWindowAsync(observation, windows,
-                    planningMap, options, routePlanner, cancellationToken);
-                reservation = grant.Reservation;
-                windows = grant.Windows;
-                firstWindow = windows[0];
-                observation = observation with
-                {
-                    Destination = firstWindow.Destination, EdgeIds = firstWindow.EdgeIds,
-                    ResourceIds = firstWindow.ResourceIds
-                };
-            }
-            else
-            {
-                reservation = await _trafficLayer.AcquireAsync(observation, cancellationToken);
-            }
+                Destination = firstWindow.Destination, EdgeIds = firstWindow.EdgeIds,
+                ResourceIds = firstWindow.ResourceIds
+            };
         }
         if (!reservation.Acquired)
         {

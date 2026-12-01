@@ -553,6 +553,114 @@ var farthestNoSafe = TransportRouteWindows.Plan(new RoutePlan(["A", "B", "C", "D
 Check(farthestNoSafe.Count == 1 && farthestNoSafe[0].Final, "FarthestWithinMaximum 无安全点时保持整条路线单窗口。");
 Console.WriteLine("PASS rolling window boundary: nearest (default) and farthest-within-maximum.");
 
+// B07-R13: continuous rolling window prefers main-lane authored safe stops over lay-by detours,
+// falling back to lay-by pockets only when exceeding the hard edge ceiling.
+var continuousMainLane = TransportRouteWindows.Plan(
+    new RoutePlan(["P-START", "P-B", "P-C", "P-D", "P-END"], ["PB", "BC", "CD", "DE"], [], 8),
+    pocketMap, new DispatchTaskStepOptions
+    {
+        RollingReservationEnabled = true,
+        SimulationAppendRollingWindowWhileMoving = true,
+        RollingWindowMinimumEdges = 2,
+        RollingWindowMaximumEdges = 3,
+        RollingWindowHardMaximumEdges = 10
+    });
+Check(continuousMainLane.Count == 1 && continuousMainLane[0].Final &&
+      continuousMainLane[0].Destination == "P-END" &&
+      !continuousMainLane[0].Path.Any(TransportRouteWindows.IsLayByStop),
+    "连续滚动窗口模式下，硬上限内直达终点时不主动拐入旁停位。");
+var continuousHardCapFallback = TransportRouteWindows.Plan(
+    new RoutePlan(["P-START", "P-B", "P-C", "P-D", "P-END"], ["PB", "BC", "CD", "DE"], [], 8),
+    pocketMap, new DispatchTaskStepOptions
+    {
+        RollingReservationEnabled = true,
+        SimulationAppendRollingWindowWhileMoving = true,
+        RollingWindowMinimumEdges = 2,
+        RollingWindowMaximumEdges = 3,
+        RollingWindowHardMaximumEdges = 3
+    });
+Check(continuousHardCapFallback.Count == 2 &&
+      continuousHardCapFallback[0].Destination == "SIM-ROAD-HOLD-P-C" &&
+      continuousHardCapFallback[1].Source == "SIM-ROAD-HOLD-P-C",
+    "连续滚动窗口模式下，主干道区间超过硬上限时仍回退至旁停位切窗。");
+
+// B07-R13: MergeAhead, IsForwardContinuation, and TryStageViaHolding reject self-loop boomerangs.
+var boomNodes = new[]
+{
+    new MapNode("SIM-ROAD-HOLD-P-A", 0, 2, MapNodeType.WaitingPoint, true, ["LOCK-A"])
+        { AllowTrafficStop = true, AllowDumperWaiting = false, AllowChargingWaiting = false, AllowTransitThrough = false },
+    new MapNode("P-A", 0, 0, MapNodeType.Waypoint, true, []),
+    new MapNode("P-M", 2, 0, MapNodeType.Waypoint, true, []),
+    new MapNode("P-X", 4, 0, MapNodeType.Waypoint, true, []),
+    new MapNode("SIM-ROAD-HOLD-P-X", 4, 2, MapNodeType.WaitingPoint, true, ["LOCK-X"])
+        { AllowTrafficStop = true, AllowDumperWaiting = false, AllowChargingWaiting = false, AllowTransitThrough = false }
+};
+var boomEdges = new[]
+{
+    new MapEdge("A-OUT", "SIM-ROAD-HOLD-P-A", "P-A", 1.8, .4, false, true, ["LOCK-A"]),
+    new MapEdge("A-IN", "P-A", "SIM-ROAD-HOLD-P-A", 1.8, .4, false, true, ["LOCK-A"]),
+    new MapEdge("AM", "P-A", "P-M", 2, 1, false, true, ["E-AM"]),
+    new MapEdge("MA", "P-M", "P-A", 2, 1, false, true, ["E-MA"]),
+    new MapEdge("MX", "P-M", "P-X", 2, 1, false, true, ["E-MX"]),
+    new MapEdge("XM", "P-X", "P-M", 2, 1, false, true, ["E-XM"]),
+    new MapEdge("X-IN", "P-X", "SIM-ROAD-HOLD-P-X", 1.8, .4, false, true, ["LOCK-X"]),
+    new MapEdge("X-OUT", "SIM-ROAD-HOLD-P-X", "P-X", 1.8, .4, false, true, ["LOCK-X"])
+};
+var boomNodeIdx = boomNodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+var boomEdgeIdx = boomEdges.ToDictionary(e => e.Id, StringComparer.OrdinalIgnoreCase);
+var boomWindows = new[]
+{
+    new AgvTransportRouteWindow(0, "SIM-ROAD-HOLD-P-A", "SIM-ROAD-HOLD-P-X",
+        ["SIM-ROAD-HOLD-P-A", "P-A", "P-M", "P-X", "SIM-ROAD-HOLD-P-X"],
+        ["A-OUT", "AM", "MX", "X-IN"], ["LOCK-A", "E-AM", "E-MX", "LOCK-X"], false),
+    new AgvTransportRouteWindow(1, "SIM-ROAD-HOLD-P-X", "SIM-ROAD-HOLD-P-A",
+        ["SIM-ROAD-HOLD-P-X", "P-X", "P-M", "P-A", "SIM-ROAD-HOLD-P-A"],
+        ["X-OUT", "XM", "MA", "A-IN"], ["LOCK-X", "E-XM", "E-MA", "LOCK-A"], false)
+};
+var boomMerge = TransportRouteWindows.MergeAhead(boomWindows, 0, 36,
+    id => boomNodeIdx.GetValueOrDefault(id), boomEdgeIdx, _ => true);
+Check(boomMerge.Absorbed == 0 && boomMerge.BlockedBy == "合并后路径存在折返或自环",
+    "MergeAhead 禁止合并出起终点相同或原路折返的自环回旋镖。");
+
+var boomMap = new MapDefinition("BOOM", "", "RobotWorld", "m", boomNodes, boomEdges,
+    [new("LOCK-A", TrafficResourceType.Station), new("LOCK-X", TrafficResourceType.Station),
+        new("E-AM", TrafficResourceType.SingleLane), new("E-MA", TrafficResourceType.SingleLane),
+        new("E-MX", TrafficResourceType.SingleLane), new("E-XM", TrafficResourceType.SingleLane)]);
+var sentAtLayBy = new AgvTransportCommandPayload("TASK-B01", "V", "P-A", "SIM-ROAD-HOLD-P-A",
+    ["P-A", "SIM-ROAD-HOLD-P-A"], null)
+{
+    Windows = [new AgvTransportRouteWindow(0, "P-A", "SIM-ROAD-HOLD-P-A",
+        ["P-A", "SIM-ROAD-HOLD-P-A"], ["A-IN"], ["LOCK-A"], false)]
+};
+Check(!GlobalPickupRoutePlanner.IsForwardContinuation(sentAtLayBy,
+        new RoutePlan(["SIM-ROAD-HOLD-P-A", "P-A", "P-M", "P-A", "SIM-ROAD-HOLD-P-A"],
+            ["A-OUT", "AM", "MA", "A-IN"], [], 8), boomMap),
+    "IsForwardContinuation 禁止绕回当前停靠旁停位的自环路线。");
+Check(!GlobalPickupRoutePlanner.IsForwardContinuation(sentAtLayBy,
+        new RoutePlan(["SIM-ROAD-HOLD-P-A", "P-A", "P-M", "P-X", "SIM-ROAD-HOLD-P-X", "P-X", "P-M", "P-A"],
+            ["A-OUT", "AM", "MX", "X-IN", "X-OUT", "XM", "MA"], [], 14), boomMap),
+    "IsForwardContinuation 禁止经另一旁停位后原路折返的回旋镖路线。");
+
+var backtrackHoldingPlanner = new KeyedPlanner(
+    new Dictionary<(string From, string To), RoutePlan>
+    {
+        [("S", "T")] = directHoldingRoute,
+        [("S", "HOLD")] = new RoutePlan(["S", "A", "HOLD"], ["SA", "AH"], ["ENTRY"], 6),
+        [("HOLD", "T")] = new RoutePlan(["HOLD", "A", "S", "B", "C", "T"], ["HB", "SA", "AB", "BC", "CT"], ["BLOCKED"], 12)
+    });
+Check(staging.TryStageViaHolding(backtrackHoldingPlanner, Activate(holdingMap), "S", "T",
+        new HashSet<string> { "BLOCKED" }, ["V"]) is null,
+    "TryStageViaHolding 禁止经候车位后原路折返重访首段节点。");
+
+var retainedMerge = await TransportRouteWindows.MergeFirstLayByAsync(
+    pocketPlan, Activate(pocketMap),
+    new DispatchTaskStepOptions { RollingWindowMergeMaximumEdges = 36, RollingWindowHardMaximumEdges = 40 },
+    new OccupiedStubPlanner(), new NearVsFarTrafficStub(), "TASK-M1", "AGV-01", default, retainedResource: "BAY-01");
+Check(retainedMerge.Windows.Count == 1 && retainedMerge.Windows[0].Destination == "P-END" &&
+      retainedMerge.Windows[0].ResourceIds.Contains("BAY-01"),
+    "绑定候车位的首窗合并跳过空闲旁停位时保留候车位资源，且不被远端路线误拦。");
+Console.WriteLine("PASS B07-R13 continuous main-lane windows, boomerang guards, and retained-bay first-window merge.");
+
 
 sealed class FollowupPlanner(RoutePlan route) : IRoutePlanner
 {
@@ -565,4 +673,28 @@ sealed class KeyedPlanner(IReadOnlyDictionary<(string From, string To), RoutePla
     public RoutePlan? Plan(string source, string destination, IReadOnlySet<string> unavailable) =>
         routes.GetValueOrDefault((source, destination)) is { } route &&
         !route.ResourceIds.Any(unavailable.Contains) ? route : null;
+}
+
+sealed class OccupiedStubPlanner : IRoutePlanner
+{
+    public RoutePlan? Plan(string source, string destination, IReadOnlySet<string> unavailable) => null;
+    public IReadOnlySet<string> GetVehicleOccupiedEdgeIds(MapDefinition map, string site, string vehicleId) =>
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+}
+
+sealed class NearVsFarTrafficStub : ITrafficResourceManager
+{
+    public Task<IReadOnlySet<string>> GetUnavailableResourceIdsAsync(string requestingTaskId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+    public Task<IReadOnlySet<string>> GetOthersRemainingRouteResourceIdsAsync(string requestingTaskId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "P-R4" });
+    public Task<IReadOnlySet<string>> GetOthersNearRouteResourceIdsAsync(string requestingTaskId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+    public Task<TrafficReservationResult> TryAcquireAsync(string ownerStepId, string taskId, string vehicleId,
+        IReadOnlyCollection<string> resourceIds, CancellationToken cancellationToken) =>
+        Task.FromResult(new TrafficReservationResult(true));
+    public Task ReleaseStepAsync(string ownerStepId, CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task ReleaseTaskExceptStepAsync(string taskId, string ownerStepId, CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task ReleaseTaskAsync(string taskId, CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task RenewTaskAsync(string taskId, CancellationToken cancellationToken) => Task.CompletedTask;
 }

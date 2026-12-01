@@ -82,12 +82,34 @@ public sealed class GlobalPickupRoutePlanner(
 
     public static bool IsForwardContinuation(AgvTransportCommandPayload payload, RoutePlan alternative, MapDefinition map)
     {
-        var completedStops = payload.Windows.Take(payload.WindowIndex)
+        if (alternative.Nodes.Count < 2) return false;
+        var logicalNodes = alternative.Nodes
+            .Select(site => MapRouteSiteMapper.ResolveLogicalNodeId(map, site))
+            .ToArray();
+        if (string.Equals(logicalNodes[0], logicalNodes[^1], StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var completedStops = payload.Windows.Take(payload.WindowIndex + 1)
             .Select(window => MapRouteSiteMapper.ResolveLogicalNodeId(map, window.Destination))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         completedStops.Add(MapRouteSiteMapper.ResolveLogicalNodeId(map, payload.Windows[0].Source));
-        return !alternative.Nodes.Skip(1).Any(site =>
-            completedStops.Contains(MapRouteSiteMapper.ResolveLogicalNodeId(map, site)));
+        completedStops.Add(MapRouteSiteMapper.ResolveLogicalNodeId(map, payload.Destination));
+        if (logicalNodes.Skip(1).Any(completedStops.Contains))
+            return false;
+
+        var nodeIndex = map.Nodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
+        for (var i = 1; i < logicalNodes.Length - 1; i++)
+        {
+            if (!string.Equals(logicalNodes[i - 1], logicalNodes[i + 1], StringComparison.OrdinalIgnoreCase))
+                continue;
+            var pivot = nodeIndex.GetValueOrDefault(logicalNodes[i]);
+            var isDeadEndBay = pivot is { Type: MapNodeType.WaitingPoint, AllowTransitThrough: false };
+            if (!isDeadEndBay) return false;
+            if (i >= 2 && i + 2 < logicalNodes.Length &&
+                string.Equals(logicalNodes[i - 2], logicalNodes[i + 2], StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
     }
 
     public StagedPickupRoute? TryStage(RoutePlan route, ActiveMapRuntimeSnapshot map, IReadOnlySet<string> unavailable,
@@ -154,6 +176,7 @@ public sealed class GlobalPickupRoutePlanner(
             if (firstLeg is not { Nodes.Count: >= 2 } || !double.IsFinite(firstLeg.Cost)) continue;
             var remaining = planner.Plan(candidate.Node.Id, target, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             if (remaining is not { Nodes.Count: >= 2 } || !double.IsFinite(remaining.Cost)) continue;
+            if (BacktracksAcrossHolding(firstLeg, remaining, map.Definition)) continue;
 
             var combined = new RoutePlan(
                 firstLeg.Nodes.Concat(remaining.Nodes.Skip(1)).ToArray(),
@@ -201,6 +224,25 @@ public sealed class GlobalPickupRoutePlanner(
 
     private static double Distance(MapNode left, MapNode right) =>
         Math.Sqrt(Math.Pow(left.X - right.X, 2) + Math.Pow(left.Y - right.Y, 2));
+
+    private static bool BacktracksAcrossHolding(RoutePlan firstLeg, RoutePlan remaining, MapDefinition map)
+    {
+        var firstLogical = firstLeg.Nodes.Select(site => MapRouteSiteMapper.ResolveLogicalNodeId(map, site)).ToArray();
+        var remLogical = remaining.Nodes.Select(site => MapRouteSiteMapper.ResolveLogicalNodeId(map, site)).ToArray();
+        var skipAnchor = firstLogical.Length >= 2 && remLogical.Length >= 2 &&
+            string.Equals(firstLogical[^2], remLogical[1], StringComparison.OrdinalIgnoreCase);
+        var visitedBeforeHolding = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var limit = skipAnchor ? firstLogical.Length - 2 : firstLogical.Length - 1;
+        for (var i = 0; i < limit; i++)
+            visitedBeforeHolding.Add(firstLogical[i]);
+        var remStart = skipAnchor ? 2 : 1;
+        for (var i = remStart; i < remLogical.Length; i++)
+        {
+            if (visitedBeforeHolding.Contains(remLogical[i]))
+                return true;
+        }
+        return false;
+    }
 
     private double? FleetClearance(IReadOnlyCollection<string> vehicleIds)
     {

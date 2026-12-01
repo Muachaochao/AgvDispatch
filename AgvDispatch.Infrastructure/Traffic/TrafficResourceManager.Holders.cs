@@ -50,7 +50,8 @@ public sealed partial class TrafficResourceManager
                     (group.Key.OwnerStepId.EndsWith("-LOCK", StringComparison.Ordinal) ||
                      group.Key.OwnerStepId.EndsWith("-EXIT", StringComparison.Ordinal) ||
                      group.Key.OwnerStepId.EndsWith("-RETURN", StringComparison.Ordinal) ||
-                     group.Key.OwnerStepId.EndsWith("-WAIT", StringComparison.Ordinal)))
+                     group.Key.OwnerStepId.EndsWith("-WAIT", StringComparison.Ordinal) ||
+                     group.Key.OwnerStepId.EndsWith("-PARK", StringComparison.Ordinal)))
                 {
                     var chargeRequest = await database.Queryable<TrafficRequestEntity>()
                         .Where(item => item.StepId == group.Key.OwnerStepId).FirstAsync(cancellationToken);
@@ -141,6 +142,47 @@ public sealed partial class TrafficResourceManager
         }
         // Unissued requests, including reference paths, are handled by the
         // traffic queue. Only a persisted executing route can rule out a bay here.
+        return result;
+    }
+
+    public async Task<IReadOnlySet<string>> GetOthersNearRouteResourceIdsAsync(string requestingTaskId,
+        CancellationToken cancellationToken)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var steps = (await database.Queryable<DispatchTaskStepEntity>()
+                .Where(item => item.Status == (int)DispatchTaskStepStatus.Executing && item.TaskId != requestingTaskId)
+                .ToListAsync(cancellationToken))
+            .Where(item => TransportStepTypes.Contains(item.StepType) && !string.IsNullOrWhiteSpace(item.VendorTaskId));
+        foreach (var step in steps)
+        {
+            var command = (await database.Queryable<AgvCommandOutboxEntity>()
+                .Where(item => item.StepId == step.StepId && item.CommandType == (int)AgvCommandType.Transport &&
+                    item.VendorCommandId == step.VendorTaskId).ToListAsync(cancellationToken)).FirstOrDefault();
+            if (command is null) continue;
+            try
+            {
+                var payload = JsonSerializer.Deserialize<AgvTransportCommandPayload>(command.PayloadJson, HolderJson);
+                if (payload is not null && payload.WindowIndex >= 0)
+                    foreach (var window in payload.Windows.Skip(payload.WindowIndex).Take(2))
+                        result.UnionWith(window.ResourceIds);
+            }
+            catch (JsonException) { }
+        }
+        var waitingRequests = await database.Queryable<TrafficRequestEntity>()
+            .Where(item => item.State == "Waiting" && item.TaskId != requestingTaskId)
+            .ToListAsync(cancellationToken);
+        foreach (var request in waitingRequests)
+        {
+            if (string.Equals(request.WaitingCategory, "ReferenceRoute", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(request.ResourceIds))
+                continue;
+            try
+            {
+                foreach (var resourceId in JsonSerializer.Deserialize<string[]>(request.ResourceIds) ?? [])
+                    result.Add(resourceId);
+            }
+            catch (JsonException) { }
+        }
         return result;
     }
 }

@@ -869,12 +869,14 @@ public sealed partial class DispatchTaskOrchestrator(
         {
             var contested = string.Equals(_stepOptions.RollingWindowMergeMode, RollingWindowMergeModes.Uncontended,
                     StringComparison.OrdinalIgnoreCase)
-                ? await trafficResources.GetOthersRemainingRouteResourceIdsAsync(task.TaskId, ct)
+                ? await trafficResources.GetOthersNearRouteResourceIdsAsync(task.TaskId, ct)
                 : null;
             var own = next.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrWhiteSpace(boundBay)) own.Add(boundBay);
             var mergeLimit = Math.Min(_stepOptions.RollingWindowMergeMaximumEdges,
                 _stepOptions.RollingWindowHardMaximumEdges > 0 ? _stepOptions.RollingWindowHardMaximumEdges : int.MaxValue);
+            if (!TransportRouteWindows.IsLayByStop(next.Destination))
+                mergeLimit = Math.Min(mergeLimit, _stepOptions.RollingWindowMaximumEdges);
             var merge = TransportRouteWindows.MergeAhead(windows, nextIndex, mergeLimit,
                 map.Graph.FindRouteNode, map.Graph.Edges,
                 candidate => !candidate.ResourceIds.Any(unavailableNow.Contains) &&
@@ -887,8 +889,8 @@ public sealed partial class DispatchTaskOrchestrator(
             }
         }
         if (payload.Destination != next.Source || next.EdgeIds.Count == 0 ||
-            next.EdgeIds.Count > (_stepOptions.RollingWindowHardMaximumEdges > 0
-                ? _stepOptions.RollingWindowHardMaximumEdges : _stepOptions.RollingWindowMaximumEdges) ||
+            (_stepOptions.RollingWindowHardMaximumEdges > 0 &&
+                next.EdgeIds.Count > _stepOptions.RollingWindowHardMaximumEdges) ||
             occupiedEdges is null || occupiedEdges.Overlaps(next.EdgeIds) ||
             next.ResourceIds.Any(unavailableNow.Contains))
             return;
@@ -1037,16 +1039,20 @@ public sealed partial class DispatchTaskOrchestrator(
             {
                 var contested = string.Equals(_stepOptions.RollingWindowMergeMode, RollingWindowMergeModes.Uncontended,
                         StringComparison.OrdinalIgnoreCase)
-                    ? await trafficResources.GetOthersRemainingRouteResourceIdsAsync(task.TaskId, cancellationToken)
+                    ? await trafficResources.GetOthersNearRouteResourceIdsAsync(task.TaskId, cancellationToken)
                     : null;
                 var own = next.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (!string.IsNullOrWhiteSpace(boundBay)) own.Add(boundBay);
                 var keep = retained ?? [];
                 var currentMap = map;
                 string? rejection = null;
+                var mergeLimit = Math.Min(_stepOptions.RollingWindowMergeMaximumEdges,
+                    _stepOptions.RollingWindowHardMaximumEdges > 0 ? _stepOptions.RollingWindowHardMaximumEdges : int.MaxValue);
+                if (_stepOptions.SimulationAppendRollingWindowWhileMoving &&
+                    !TransportRouteWindows.IsLayByStop(next.Destination))
+                    mergeLimit = Math.Min(mergeLimit, _stepOptions.RollingWindowMaximumEdges);
                 var merge = TransportRouteWindows.MergeAhead(windows, nextIndex,
-                    Math.Min(_stepOptions.RollingWindowMergeMaximumEdges,
-                        _stepOptions.RollingWindowHardMaximumEdges > 0 ? _stepOptions.RollingWindowHardMaximumEdges : int.MaxValue),
+                    mergeLimit,
                     currentMap.Graph.FindRouteNode, currentMap.Graph.Edges,
                     candidate =>
                     {
@@ -1056,7 +1062,7 @@ public sealed partial class DispatchTaskOrchestrator(
                             candidate.ResourceIds.FirstOrDefault(id => !own.Contains(id) && contested.Contains(id));
                         rejection = resource is not null ? $"资源 {resource} 不可用" :
                             edge is not null ? $"路段 {edge} 有车辆实体占用" :
-                            otherRoute is not null ? $"资源 {otherRoute} 与另一车辆剩余路线竞争" : null;
+                            otherRoute is not null ? $"资源 {otherRoute} 与另一车辆近端路线竞争" : null;
                         return rejection is null;
                     });
                 if (merge.Absorbed > 0)
