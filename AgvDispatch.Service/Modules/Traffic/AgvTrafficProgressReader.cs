@@ -83,7 +83,7 @@ public sealed class AgvTrafficProgressReader(
         var step = steps[0];
         if (string.IsNullOrWhiteSpace(step.VendorTaskId)) return null;
         var commands = await database.Queryable<AgvCommandOutboxEntity>()
-            .Where(command => command.StepId == step.StepId && command.VendorCommandId == step.VendorTaskId &&
+            .Where(command => command.StepId == step.StepId &&
                 command.CommandType == (int)AgvCommandType.Transport &&
                 command.Status == (int)AgvCommandStatus.Sent)
             .ToListAsync(ct);
@@ -97,13 +97,14 @@ public sealed class AgvTrafficProgressReader(
             route.AgvSites.Length != route.EdgeIds.Length + 1) return null;
 
         var windowStart = 0;
+        var windows = Array.Empty<AgvTransportRouteWindow>();
         if (payload.Windows.Count == 0)
         {
             if (path.Count != route.AgvSites.Length) return null;
         }
         else
         {
-            var windows = payload.Windows.OrderBy(item => item.Index).ToArray();
+            windows = payload.Windows.OrderBy(item => item.Index).ToArray();
             if (payload.WindowIndex < 0 || payload.WindowIndex >= windows.Length ||
                 windows.Where((item, index) => item.Index != index || item.EdgeIds is null).Any())
                 return null;
@@ -126,9 +127,46 @@ public sealed class AgvTrafficProgressReader(
             return null;
 
         var segmentIds = AgvTransportSegmentIds.For(step.VendorTaskId, path.Count);
+        var matchers = new List<WindowSegmentMatcher>
+        {
+            new(path.ToArray(), segmentIds.ToArray(), windowStart)
+        };
+        if (windows.Length > 0)
+        {
+            var visited = new HashSet<string>(StringComparer.Ordinal) { step.VendorTaskId };
+            var cursorPayload = payload;
+            var cursorWindowIndex = payload.WindowIndex;
+            while (cursorPayload.AppendWhileMoving &&
+                   !string.IsNullOrWhiteSpace(cursorPayload.PreviousVendorTaskId) &&
+                   cursorWindowIndex > 0 &&
+                   visited.Add(cursorPayload.PreviousVendorTaskId))
+            {
+                var prevCommands = commands
+                    .Where(item => item.VendorCommandId == cursorPayload.PreviousVendorTaskId &&
+                                   item.ExecutionMapId == route.MapId &&
+                                   item.ExecutionMapVersionId == route.MapVersionId)
+                    .ToArray();
+                if (prevCommands.Length != 1) break;
+                var prevPayload = JsonSerializer.Deserialize<AgvTransportCommandPayload>(prevCommands[0].PayloadJson, JsonOptions);
+                if (prevPayload?.Path is not { Count: >= 2 } prevPath) break;
+                var prevWindowIndex = cursorWindowIndex - 1;
+                var prevWindow = windows[prevWindowIndex];
+                var prevWindowStart = windows.Take(prevWindowIndex).Sum(item => item.EdgeIds.Count);
+                if (prevWindow.EdgeIds.Count != prevPath.Count - 1 ||
+                    !route.EdgeIds.Skip(prevWindowStart).Take(prevWindow.EdgeIds.Count)
+                        .SequenceEqual(prevWindow.EdgeIds, StringComparer.OrdinalIgnoreCase) ||
+                    !route.AgvSites.Skip(prevWindowStart).Take(prevPath.Count)
+                        .SequenceEqual(prevPath, StringComparer.OrdinalIgnoreCase))
+                    break;
+                var prevSegmentIds = AgvTransportSegmentIds.For(cursorPayload.PreviousVendorTaskId, prevPath.Count);
+                matchers.Add(new(prevPath.ToArray(), prevSegmentIds.ToArray(), prevWindowStart));
+                cursorPayload = prevPayload;
+                cursorWindowIndex = prevWindowIndex;
+            }
+        }
         return new(step.TaskId, step.StepId, step.VendorTaskId, command.CommandId,
             command.ExecutionRouteSnapshotHash!, route.MapId, route.MapVersionId,
-            route.CoordinateFrameId, path.ToArray(), segmentIds.ToArray(), windowStart,
+            route.CoordinateFrameId, matchers.ToArray(),
             profiles[0].MaximumPositionUncertaintyMeters, new DateTimeOffset(sentAt));
     }
 
@@ -143,23 +181,24 @@ public sealed class AgvTrafficProgressReader(
             return null;
 
         var indexed = snapshot.Tasks
-            .Select(task => (Task: task, Index: Array.FindIndex(context.SegmentIds,
-                id => id.Equals(task.TaskId, StringComparison.Ordinal))))
+            .SelectMany(task => context.Windows.Select(window => (Window: window, Task: task,
+                Index: Array.FindIndex(window.SegmentIds, id => id.Equals(task.TaskId, StringComparison.Ordinal)))))
             .Where(row => row.Index >= 0)
             .ToArray();
         var running = indexed.Where(row => row.Task.Status == 2).ToArray();
+        if (running.Length > 1) return null;
         var candidates = running.Length == 1
             ? running
             : indexed.Where(row => row.Task.Status == 1).ToArray();
         if (candidates.Length != 1) return null;
-        var currentIndex = candidates[0].Index;
-        if (!string.Equals(snapshot.SourceStation, context.WindowPath[currentIndex], StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(snapshot.TargetStation, context.WindowPath[currentIndex + 1], StringComparison.OrdinalIgnoreCase))
+        var matched = candidates[0];
+        if (!string.Equals(snapshot.SourceStation, matched.Window.WindowPath[matched.Index], StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(snapshot.TargetStation, matched.Window.WindowPath[matched.Index + 1], StringComparison.OrdinalIgnoreCase))
             return null;
 
         // A running move task proves only that its preceding edges are complete.
         // The current edge is not declared complete from percentage alone.
-        var lastFullyTraversed = context.WindowStartEdgeIndex + currentIndex - 1;
+        var lastFullyTraversed = matched.Window.WindowStartEdgeIndex + matched.Index - 1;
         var epoch = "ROBOKIT-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(
                 $"{snapshot.VehicleId}|{context.VendorTaskId}|{context.CommandId}|{context.RouteRevision}")))[..16];
@@ -169,9 +208,10 @@ public sealed class AgvTrafficProgressReader(
             confidence, context.PositionUncertaintyMeters, snapshot.Quality, true, true, observedAt);
     }
 
+    private sealed record WindowSegmentMatcher(string[] WindowPath, string[] SegmentIds, int WindowStartEdgeIndex);
+
     private sealed record ProgressContext(string TaskId, string StepId, string VendorTaskId,
         string CommandId, string RouteRevision, string MapId, string MapVersionId,
-        string CoordinateFrameId,
-        string[] WindowPath, string[] SegmentIds, int WindowStartEdgeIndex,
+        string CoordinateFrameId, WindowSegmentMatcher[] Windows,
         double PositionUncertaintyMeters, DateTimeOffset SentAt);
 }
