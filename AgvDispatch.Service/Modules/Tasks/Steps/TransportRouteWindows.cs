@@ -103,10 +103,13 @@ public static class TransportRouteWindows
         var layBys = FindLayBys(findNode, edges);
         var minimum = Math.Clamp(options.RollingWindowMinimumEdges, 1, 100);
         var maximum = Math.Max(minimum, Math.Clamp(options.RollingWindowMaximumEdges, 1, 1000));
+        var hardMaximum = options.RollingWindowHardMaximumEdges;
+        var preferMainLane = options.SimulationAppendRollingWindowWhileMoving;
         var farthest = string.Equals(options.RollingWindowBoundary, RollingWindowBoundaries.FarthestWithinMaximum,
             StringComparison.OrdinalIgnoreCase);
         var windows = new List<AgvTransportRouteWindow>();
         var start = 0;
+        var startedAtLayBy = false;
         while (start < route.Nodes.Count - 1)
         {
             var remainingEdges = route.Nodes.Count - 1 - start;
@@ -124,7 +127,65 @@ public static class TransportRouteWindows
             var boundary = -1;
             bool CanStop(int index) =>
                 IsStableStop(nodes[index], canStageAt) || layBys.ContainsKey(nodes[index].Id);
-            if (farthest)
+            if (preferMainLane)
+            {
+                var startOverhead = startedAtLayBy ? 1 : 0;
+                var mainLaneBudget = hardMaximum > 0 ? Math.Max(minimum, hardMaximum - startOverhead) : int.MaxValue;
+                var pocketBudget = hardMaximum > 0 ? Math.Max(minimum, hardMaximum - startOverhead - 1) : int.MaxValue;
+                if (farthest)
+                {
+                    for (var index = Math.Min(start + Math.Min(maximum, mainLaneBudget), route.Nodes.Count - 2);
+                         index >= lower; index--)
+                    {
+                        if (!IsStableStop(nodes[index], canStageAt)) continue;
+                        boundary = index;
+                        break;
+                    }
+                    if (boundary < 0)
+                    {
+                        var searchEnd = Math.Min(route.Nodes.Count - 2,
+                            mainLaneBudget == int.MaxValue ? route.Nodes.Count - 2 : start + mainLaneBudget);
+                        for (var index = Math.Max(lower, start + maximum + 1); index <= searchEnd; index++)
+                        {
+                            if (!IsStableStop(nodes[index], canStageAt)) continue;
+                            boundary = index;
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    var searchEnd = Math.Min(route.Nodes.Count - 2,
+                        mainLaneBudget == int.MaxValue ? route.Nodes.Count - 2 : start + mainLaneBudget);
+                    for (var index = lower; index <= searchEnd; index++)
+                    {
+                        if (!IsStableStop(nodes[index], canStageAt)) continue;
+                        boundary = index;
+                        break;
+                    }
+                }
+                if (boundary < 0 && remainingEdges > mainLaneBudget)
+                {
+                    var pocketCap = Math.Min(route.Nodes.Count - 2,
+                        pocketBudget == int.MaxValue ? route.Nodes.Count - 2 : start + pocketBudget);
+                    for (var index = Math.Min(start + maximum, pocketCap); index >= lower; index--)
+                    {
+                        if (!layBys.ContainsKey(nodes[index].Id)) continue;
+                        boundary = index;
+                        break;
+                    }
+                    if (boundary < 0)
+                    {
+                        for (var index = Math.Max(lower, start + maximum + 1); index <= pocketCap; index++)
+                        {
+                            if (!layBys.ContainsKey(nodes[index].Id)) continue;
+                            boundary = index;
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (farthest)
             {
                 // Each window ends with a full stop and a renewal; with dense safe points the nearest-stop
                 // rule stops every few metres. Prefer the farthest safe stop the preferred maximum allows.
@@ -154,11 +215,14 @@ public static class TransportRouteWindows
                 boundary = authored >= 0 && authored <= start + maximum ? authored : pocket;
                 if (boundary < 0) boundary = authored;
             }
-            for (var index = farthest ? Math.Max(lower, start + maximum + 1) : lower;
-                 boundary < 0 && index < route.Nodes.Count - 1; index++)
+            if (!preferMainLane)
             {
-                if (!CanStop(index)) continue;
-                boundary = index;
+                for (var index = farthest ? Math.Max(lower, start + maximum + 1) : lower;
+                     boundary < 0 && index < route.Nodes.Count - 1; index++)
+                {
+                    if (!CanStop(index)) continue;
+                    boundary = index;
+                }
             }
 
             if (boundary < 0)
@@ -168,12 +232,13 @@ public static class TransportRouteWindows
             }
 
             windows.Add(Window(route, nodes, edges, start, boundary, false));
+            startedAtLayBy = !IsStableStop(nodes[boundary], canStageAt) && layBys.ContainsKey(nodes[boundary].Id);
             start = boundary;
         }
 
         if (windows.Count == 0 || windows[^1].Final is false)
             windows.Add(Window(route, nodes, edges, start, route.Nodes.Count - 1, true));
-        windows = UseLayByStops(windows, findNode, edges, layBys);
+        windows = UseLayByStops(windows, findNode, edges, layBys, preferMainLane, canStageAt);
         return EnforceHardMaximum(
             windows.Select((window, index) => window with { Index = index }).ToArray(),
             route, options.RollingWindowHardMaximumEdges, skipOversizedCandidate);
@@ -218,7 +283,9 @@ public static class TransportRouteWindows
         IReadOnlyList<AgvTransportRouteWindow> windows,
         Func<string, MapNode?> findNode,
         IReadOnlyDictionary<string, MapEdge> edges,
-        IReadOnlyDictionary<string, LayByStop> layBys)
+        IReadOnlyDictionary<string, LayByStop> layBys,
+        bool preferMainLane,
+        Func<MapNode, bool>? canStageAt)
     {
         var result = windows.ToList();
         for (var index = 0; index < result.Count - 1; index++)
@@ -228,6 +295,7 @@ public static class TransportRouteWindows
             if (first.Final || !string.Equals(first.Destination, second.Source, StringComparison.OrdinalIgnoreCase))
                 continue;
             if (findNode(first.Destination) is not { } anchor ||
+                (preferMainLane && IsStableStop(anchor, canStageAt)) ||
                 !layBys.TryGetValue(anchor.Id, out var layBy) ||
                 !edges.ContainsKey(layBy.EntryEdge) || !edges.ContainsKey(layBy.ExitEdge)) continue;
             result[index] = Rebuild(first, index,
@@ -368,6 +436,12 @@ public static class TransportRouteWindows
                 break;
             }
             if (path.Count != edgeIds.Count + 1) break;
+            if (string.Equals(merged.Source, following.Destination, StringComparison.OrdinalIgnoreCase) ||
+                HasReversalOrDuplicateNode(path))
+            {
+                blockedBy = "合并后路径存在折返或自环";
+                break;
+            }
             var nodes = new MapNode[path.Count];
             var known = true;
             for (var i = 0; i < path.Count; i++)
@@ -399,12 +473,25 @@ public static class TransportRouteWindows
         return (result, absorbed, pockets, blockedBy);
     }
 
-    internal static bool IsLayByStop(string site) =>
+    public static bool IsLayByStop(string site) =>
         site.StartsWith("SIM-ROAD-HOLD-", StringComparison.OrdinalIgnoreCase);
 
-    internal static async Task<(IReadOnlyList<AgvTransportRouteWindow> Windows, string? Reason)> MergeFirstLayByAsync(
+    private static bool HasReversalOrDuplicateNode(IReadOnlyList<string> path)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < path.Count; i++)
+        {
+            if (!seen.Add(path[i])) return true;
+            if (i >= 2 && string.Equals(path[i - 2], path[i], StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    public static async Task<(IReadOnlyList<AgvTransportRouteWindow> Windows, string? Reason)> MergeFirstLayByAsync(
         IReadOnlyList<AgvTransportRouteWindow> windows, ActiveMapRuntimeSnapshot? map, DispatchTaskStepOptions options,
-        IRoutePlanner planner, ITrafficResourceManager traffic, string taskId, string vehicleId, CancellationToken ct)
+        IRoutePlanner planner, ITrafficResourceManager traffic, string taskId, string vehicleId, CancellationToken ct,
+        string? retainedResource = null)
     {
         if (map is null || windows.Count < 2 || !IsLayByJunction(windows[0], windows[1], map.Graph.FindRouteNode) ||
             options.RollingWindowMergeMaximumEdges <= 0)
@@ -415,9 +502,10 @@ public static class TransportRouteWindows
         if (occupied is null) return (windows, "旁停位首窗保留：没有车辆实体占用快照。");
         var unavailable = await traffic.GetUnavailableResourceIdsAsync(taskId, ct);
         var contested = string.Equals(options.RollingWindowMergeMode, RollingWindowMergeModes.Uncontended, StringComparison.OrdinalIgnoreCase)
-            ? await traffic.GetOthersRemainingRouteResourceIdsAsync(taskId, ct)
+            ? await traffic.GetOthersNearRouteResourceIdsAsync(taskId, ct)
             : null;
         var baseResources = first.ResourceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(retainedResource)) baseResources.Add(retainedResource);
         string? rejection = null;
         var limit = options.RollingWindowHardMaximumEdges > 0
             ? Math.Min(options.RollingWindowMergeMaximumEdges, options.RollingWindowHardMaximumEdges)
@@ -430,12 +518,21 @@ public static class TransportRouteWindows
                 candidate.ResourceIds.FirstOrDefault(id => !baseResources.Contains(id) && contested.Contains(id));
             rejection = blocked is not null ? $"资源 {blocked} 不可用" :
                 bodyEdge is not null ? $"路段 {bodyEdge} 有车辆实体占用" :
-                contention is not null ? $"资源 {contention} 与另一车辆剩余路线竞争" : null;
+                contention is not null ? $"资源 {contention} 与另一车辆近端路线竞争" : null;
             return rejection is null;
         });
-        return merge.PocketsSkipped > 0
-            ? (merge.Windows, $"首窗合并，跳过 {merge.PocketsSkipped} 个旁停位，仍须通过实际路权仲裁。")
-            : (windows, $"旁停位首窗保留：{rejection ?? merge.BlockedBy ?? "路径不能连续拼接"}。");
+        if (merge.PocketsSkipped <= 0)
+            return (windows, $"旁停位首窗保留：{rejection ?? merge.BlockedBy ?? "路径不能连续拼接"}。");
+        var mergedWindows = merge.Windows;
+        if (!string.IsNullOrWhiteSpace(retainedResource))
+        {
+            mergedWindows = mergedWindows.Select(window => window with
+            {
+                ResourceIds = window.ResourceIds.Append(retainedResource)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray()
+            }).ToArray();
+        }
+        return (mergedWindows, $"首窗合并，跳过 {merge.PocketsSkipped} 个旁停位，仍须通过实际路权仲裁。");
     }
 
     private static bool IsLayByJunction(AgvTransportRouteWindow first, AgvTransportRouteWindow second,

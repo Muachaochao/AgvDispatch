@@ -31,6 +31,10 @@ public interface ITrafficResourceManager
     /// later windows, pending request). Empty when unknown.</summary>
     Task<IReadOnlySet<string>> GetOthersRemainingRouteResourceIdsAsync(string requestingTaskId, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+    /// <summary>Resources on other executing vehicles' active and immediate next rolling window,
+    /// plus active waiting requests. Used by look-ahead merge to avoid distant false contention.</summary>
+    Task<IReadOnlySet<string>> GetOthersNearRouteResourceIdsAsync(string requestingTaskId, CancellationToken cancellationToken) =>
+        GetOthersRemainingRouteResourceIdsAsync(requestingTaskId, cancellationToken);
     // Explicit layer-four lifecycle work; candidate route readers must stay read-only.
     Task PrepareDispatchCycleAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     // A lease remains fixed even when a previous prepare crashed before assigning

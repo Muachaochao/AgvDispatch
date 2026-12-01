@@ -39,8 +39,8 @@ public sealed class DispatchTaskStepOptions
     public int RollingWindowMergeMaximumEdges
     {
         get => configuredMergeMaximumEdges ?? (RollingWindowHardMaximumEdges > 0
-            ? Math.Min(24, RollingWindowHardMaximumEdges)
-            : 24);
+            ? Math.Min(36, RollingWindowHardMaximumEdges)
+            : 36);
         set => configuredMergeMaximumEdges = value;
     }
     public string RollingWindowMergeMode { get; set; } = RollingWindowMergeModes.Uncontended;

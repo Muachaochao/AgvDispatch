@@ -155,6 +155,8 @@ public static class TaskWaitingBayRouter
         for (var index = start + 1; index < windows.Count; index++)
         {
             var candidate = windows[index];
+            if (TransportRouteWindows.IsLayByStop(windows[index - 1].Destination))
+                break;
             var limit = candidate.Final && index == start + 1 && hardLimit > 0 ? hardLimit : upstreamLimit;
             edgeCount += candidate.EdgeIds.Count;
             if (edgeCount > limit || HasConflict(candidate) ||
