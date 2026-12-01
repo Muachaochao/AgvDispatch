@@ -144,3 +144,31 @@ test('keeps business seconds and wall time separate and stops at report cutoff',
   assert.deepEqual(runTiming({ scenario: { id: 'new', startedAt: 100 },
     report: { id: 'old', startedAt: 20, finishedAt: 60 } }), { rate: undefined, businessSeconds: undefined, wallSeconds: undefined })
 })
+
+test('gates continuation calls on running fresh idle instance and builds sequential business-calls payload', () => {
+  assert.equal(monitor.canContinueSimulationCalls(
+    { running: true, fresh: true, configuration: { stations: [{ stationId: 'CNC-111' }] } }, false, false), true)
+  assert.equal(monitor.canContinueSimulationCalls(
+    { running: true, fresh: true, configuration: { stations: [{ stationId: 'CNC-111' }] } }, true, false), false)
+  assert.equal(monitor.canContinueSimulationCalls(
+    { running: true, fresh: false, configuration: { stations: [{ stationId: 'CNC-111' }] } }, false, false), false)
+  assert.equal(monitor.canContinueSimulationCalls(
+    { running: false, fresh: true, configuration: { stations: [{ stationId: 'CNC-111' }] } }, false, false), false)
+  assert.equal(monitor.canContinueSimulationCalls(
+    { running: true, fresh: true, configuration: { stations: [] } }, false, false), false)
+
+  const payload = monitor.buildContinuationCallsRequest(['CNC-111', 'CNC-239', 'CNC-111'], 3, 3600)
+  assert.deepEqual(payload, {
+    name: 'business-calls',
+    timeoutSeconds: 3600,
+    calls: [
+      { stationId: 'CNC-111', atSeconds: 0 },
+      { stationId: 'CNC-239', atSeconds: 3 },
+      { stationId: 'CNC-111', atSeconds: 6 },
+    ],
+  })
+  assert.throws(() => monitor.buildContinuationCallsRequest([], 3, 3600))
+  assert.throws(() => monitor.buildContinuationCallsRequest(['BAD-1'], 3, 3600))
+  assert.throws(() => monitor.buildContinuationCallsRequest(['CNC-001'], -1, 3600))
+  assert.throws(() => monitor.buildContinuationCallsRequest(['CNC-001'], 3, 10))
+})
