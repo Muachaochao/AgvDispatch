@@ -115,7 +115,7 @@ internal static class Program
     static async Task<TrafficRequestSnapshot[]> Backend()
     {
         using var db=DatabaseFactory.Create(new DatabaseOptions{DatabasePath=Path.Combine(Path.GetTempPath(),"agv-wait-"+Guid.NewGuid().ToString("N"),"test.db")});
-        var catalog=new TrafficResourceCatalog([new("BLOCK",TrafficResourceType.NarrowAisle),new("OWN",TrafficResourceType.Station)]);await new DatabaseInitializer(db,catalog).InitializeAsync(default);
+        var catalog=new TrafficResourceCatalog([new("BLOCK",TrafficResourceType.NarrowAisle),new("OWN",TrafficResourceType.Station),new("WAIT-04",TrafficResourceType.Station),new("SEG-0525",TrafficResourceType.SingleLane)]);await new DatabaseInitializer(db,catalog).InitializeAsync(default);
         var clock=new WaitingClock();var manager=new TrafficResourceManager(db,catalog,new(TimeSpan.FromSeconds(30)),clock);
         var control=new TrafficResourceControlService(db,catalog,clock:clock);
         foreach(var id in new[]{"A","HOLDER"})await db.Insertable(new DispatchTaskEntity{TaskId=id,StationId=id,Stage=10,Priority=5,CreatedAt=DateTime.Now,UpdatedAt=DateTime.Now}).ExecuteCommandAsync();
@@ -183,6 +183,16 @@ internal static class Program
             var response=await(Task<TrafficControlPipeResponse>)dispatch.Invoke(server,[user,input,timeout.Token])!;var output=JsonSerializer.SerializeToUtf8Bytes(response,new JsonSerializerOptions(JsonSerializerDefaults.Web));BinaryPrimitives.WriteInt32LittleEndian(header,output.Length);await pipe.WriteAsync(header,timeout.Token);await pipe.WriteAsync(output,timeout.Token);await pipe.FlushAsync(timeout.Token);});
         using var realClient=new NamedPipeTrafficControlClient(name);var received=await realClient.GetTrafficWaitingAsync(new("BLOCK",80),timeout.Token);await host;
         Check(received.Items[0].WaitingSince?.Offset==TimeSpan.Zero && received.Items[0].WaitingSeconds!=null && received.Items[0].Priority>=80,"隔离真实管道保留UTC起点时长和优先级");
+        // B07-R14: completed DeliverFullBoxToDumper step + executing WaitDumperReady request must report Known holder route.
+        await db.Insertable(new DispatchTaskEntity{TaskId="TASK-WAIT-H",StationId="CNC-075",VehicleId="AGV-H2",Stage=40,Priority=50,CreatedAt=DateTime.Now,UpdatedAt=DateTime.Now}).ExecuteCommandAsync();
+        await db.Insertable(new DispatchTaskStepEntity{StepId="STEP-DELIVER-H",TaskId="TASK-WAIT-H",Sequence=3,StepType=(int)AgvDispatch.Domain.Tasks.DispatchTaskStepType.DeliverFullBoxToDumper,Status=(int)AgvDispatch.Domain.Tasks.DispatchTaskStepStatus.Completed,SourceSite="BUS-CNC-075",DestinationSite="WAIT-04",VehicleId="AGV-H2",CreatedAt=DateTime.Now,UpdatedAt=DateTime.Now}).ExecuteCommandAsync();
+        await db.Insertable(new DispatchTaskStepEntity{StepId="STEP-DUMPER-H",TaskId="TASK-WAIT-H",Sequence=4,StepType=(int)AgvDispatch.Domain.Tasks.DispatchTaskStepType.WaitForDumperReady,Status=(int)AgvDispatch.Domain.Tasks.DispatchTaskStepStatus.Executing,SourceSite="DUMPER-001",DestinationSite="DUMPER-001",VehicleId="AGV-H2",CreatedAt=DateTime.Now,UpdatedAt=DateTime.Now}).ExecuteCommandAsync();
+        await manager.TryAcquireAsync("STEP-DELIVER-H","TASK-WAIT-H","AGV-H2",["WAIT-04","SEG-0525"],default);
+        await db.Insertable(new TrafficRequestEntity{StepId="STEP-DUMPER-H",TaskId="TASK-WAIT-H",VehicleId="AGV-H2",Source="WAIT-04",Destination="DUMPER-001",State="Waiting",ResourceIds="[\"DUMPER-001\",\"SEG-0524\",\"SEG-0525\",\"WAIT-04\"]",Reason="等待倒料机就绪",RequestedAt=DateTime.Now,UpdatedAt=DateTime.Now}).ExecuteCommandAsync();
+        var dumperHolders=await manager.GetBlockingHoldersAsync("TASK-OTHER",["SEG-0525"],default);
+        Check(dumperHolders is {Count:1} && dumperHolders[0].Known && dumperHolders[0].FinalDestination=="WAIT-04" && dumperHolders[0].RemainingRouteResourceIds.Contains("DUMPER-001") && dumperHolders[0].RemainingRouteResourceIds.Contains("SEG-0524"),"倒料候车阶段持有已完运输步骤租约时，阻塞占用方路线可证明并包含完整进倒料路径");
+        await manager.ReleaseStepAsync("STEP-DELIVER-H",default);
+        await db.Deleteable<TrafficRequestEntity>().Where(r=>r.StepId=="STEP-DUMPER-H").ExecuteCommandAsync();
         return (await control.GetWaitingAsync(new(PageSize:200),default)).Items.Concat((await control.GetWaitingAsync(new(PageNumber:2,PageSize:200),default)).Items).ToArray();
     }
 }

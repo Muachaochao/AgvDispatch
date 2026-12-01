@@ -652,6 +652,42 @@ Check(staging.TryStageViaHolding(backtrackHoldingPlanner, Activate(holdingMap), 
         new HashSet<string> { "BLOCKED" }, ["V"]) is null,
     "TryStageViaHolding 禁止经候车位后原路折返重访首段节点。");
 
+// B07-R14: GlobalPickupRoutePlanner must never select a SIM-ROAD-HOLD-* lay-by pocket as a first-window staging site.
+var layByHoldingMap = new MapDefinition("layby-holding", "", "CadWorld", "m",
+[
+    new("S", 0, 0, MapNodeType.Station, true, ["RS"]),
+    new("A", 5, 0, MapNodeType.Waypoint, true, ["RA"]),
+    new("SIM-ROAD-HOLD-A", 10, 0, MapNodeType.WaitingPoint, true, ["SIM-STOP-A"])
+        { AllowTrafficStop = true, AllowDumperWaiting = false, AllowChargingWaiting = false, AllowTransitThrough = false },
+    new("T", 15, 0, MapNodeType.Station, true, ["RT"]),
+],
+[
+    new("SA", "S", "A", 5, 1, false, true, ["ESA"]),
+    new("AH", "A", "SIM-ROAD-HOLD-A", 5, 1, false, true, ["EAH"]),
+    new("HT", "SIM-ROAD-HOLD-A", "T", 5, 1, false, true, ["EHT"]),
+    new("AT", "A", "T", 10, 1, false, true, ["EAT"]),
+],
+[
+    new("RS", TrafficResourceType.Station),
+    new("RA", TrafficResourceType.Intersection),
+    new("SIM-STOP-A", TrafficResourceType.Station),
+    new("RT", TrafficResourceType.Station),
+    new("ESA", TrafficResourceType.SingleLane),
+    new("EAH", TrafficResourceType.SingleLane),
+    new("EHT", TrafficResourceType.SingleLane),
+    new("EAT", TrafficResourceType.SingleLane),
+]);
+var layByHoldingPlanner = new KeyedPlanner(
+    new Dictionary<(string From, string To), RoutePlan>
+    {
+        [("S", "T")] = new RoutePlan(["S", "A", "T"], ["SA", "AT"], ["BLOCKED"], 15),
+        [("S", "SIM-ROAD-HOLD-A")] = new RoutePlan(["S", "A", "SIM-ROAD-HOLD-A"], ["SA", "AH"], ["ESA", "EAH", "SIM-STOP-A"], 10),
+        [("SIM-ROAD-HOLD-A", "T")] = new RoutePlan(["SIM-ROAD-HOLD-A", "T"], ["HT"], ["BLOCKED"], 5),
+    });
+Check(staging.TryStageViaHolding(layByHoldingPlanner, Activate(layByHoldingMap), "S", "T",
+        new HashSet<string> { "BLOCKED" }, ["V"]) is null,
+    "TryStageViaHolding 不得选用主干道旁停位 SIM-ROAD-HOLD-* 作为首窗中转候车点。");
+
 var retainedMerge = await TransportRouteWindows.MergeFirstLayByAsync(
     pocketPlan, Activate(pocketMap),
     new DispatchTaskStepOptions { RollingWindowMergeMaximumEdges = 36, RollingWindowHardMaximumEdges = 40 },

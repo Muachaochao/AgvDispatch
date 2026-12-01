@@ -29,7 +29,8 @@ public static class PartialWindowAdvance
         IReadOnlyCollection<string>? retained = null,
         int minimumEdges = 1,
         IReadOnlySet<string>? occupiedEdges = null,
-        IReadOnlyDictionary<string, MapEdge>? edges = null)
+        IReadOnlyDictionary<string, MapEdge>? edges = null,
+        bool allowLayByCut = true)
     {
         ArgumentNullException.ThrowIfNull(windows);
         if (nextIndex < 1 || nextIndex >= windows.Count) return new(null, "只拆分尚未下发的后续窗口。");
@@ -52,35 +53,13 @@ public static class PartialWindowAdvance
         var future = holders.SelectMany(holder => holder.RemainingRouteResourceIds).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var lower = Math.Max(1, minimumEdges);
         var layBys = edges is null ? null : TransportRouteWindows.FindLayBys(findNode, edges);
-        for (var cut = next.Path.Count - 2; cut >= lower; cut--)
+
+        Decision? TryBuild(int cut, AgvTransportRouteWindow prefix, AgvTransportRouteWindow remainder, string stopLabel)
         {
-            if (findNode(next.Path[cut]) is not { } node) continue;
-            AgvTransportRouteWindow prefix;
-            AgvTransportRouteWindow remainder;
-            string stopLabel;
-            if (TransportRouteWindows.IsStableStop(node, null))
-            {
-                prefix = new AgvTransportRouteWindow(next.Index, next.Source, next.Path[cut],
-                    next.Path.Take(cut + 1).ToArray(), next.EdgeIds.Take(cut).ToArray(), [], false);
-                remainder = new AgvTransportRouteWindow(next.Index + 1, next.Path[cut], next.Destination,
-                    next.Path.Skip(cut).ToArray(), next.EdgeIds.Skip(cut).ToArray(), [], next.Final);
-                stopLabel = $"安全点{next.Path[cut]}";
-            }
-            else if (layBys is not null && layBys.TryGetValue(node.Id, out var layBy) &&
-                     !string.Equals(next.Source, layBy.Site, StringComparison.OrdinalIgnoreCase) &&
-                     !string.Equals(next.Destination, layBy.Site, StringComparison.OrdinalIgnoreCase))
-            {
-                prefix = new AgvTransportRouteWindow(next.Index, next.Source, layBy.Site,
-                    [.. next.Path.Take(cut + 1), layBy.Site], [.. next.EdgeIds.Take(cut), layBy.EntryEdge], [], false);
-                remainder = new AgvTransportRouteWindow(next.Index + 1, layBy.Site, next.Destination,
-                    [layBy.Site, .. next.Path.Skip(cut)], [layBy.ExitEdge, .. next.EdgeIds.Skip(cut)], [], next.Final);
-                stopLabel = $"旁停位{layBy.Site}";
-            }
-            else continue;
-            if (occupiedEdges?.Overlaps(prefix.EdgeIds) == true) continue;
+            if (occupiedEdges?.Overlaps(prefix.EdgeIds) == true) return null;
             var prefixResources = resourcesOf(prefix);
-            if (prefixResources.Any(unavailable.Contains)) continue;
-            if (prefixResources.Any(future.Contains)) continue;
+            if (prefixResources.Any(unavailable.Contains)) return null;
+            if (prefixResources.Any(future.Contains)) return null;
             prefix = prefix with
             {
                 ResourceIds = prefixResources.Concat(retained ?? []).Distinct(StringComparer.OrdinalIgnoreCase)
@@ -90,6 +69,37 @@ public static class PartialWindowAdvance
             var result = windows.Take(nextIndex).Append(prefix).Append(remainder).Concat(windows.Skip(nextIndex + 1))
                 .Select((window, index) => window with { Index = index }).ToArray();
             return new(result, $"分批路权：先申请至{stopLabel}（{cut}/{next.EdgeIds.Count}段），其余待占用方通过后再申请。", cut);
+        }
+
+        for (var cut = next.Path.Count - 2; cut >= lower; cut--)
+        {
+            if (findNode(next.Path[cut]) is not { } node) continue;
+            if (!TransportRouteWindows.IsStableStop(node, null)) continue;
+            var prefix = new AgvTransportRouteWindow(next.Index, next.Source, next.Path[cut],
+                next.Path.Take(cut + 1).ToArray(), next.EdgeIds.Take(cut).ToArray(), [], false);
+            var remainder = new AgvTransportRouteWindow(next.Index + 1, next.Path[cut], next.Destination,
+                next.Path.Skip(cut).ToArray(), next.EdgeIds.Skip(cut).ToArray(), [], next.Final);
+            if (TryBuild(cut, prefix, remainder, $"安全点{next.Path[cut]}") is { } mainDecision)
+                return mainDecision;
+        }
+
+        if (allowLayByCut && layBys is not null && !TransportRouteWindows.IsLayByStop(next.Source))
+        {
+            for (var cut = next.Path.Count - 2; cut >= lower; cut--)
+            {
+                if (findNode(next.Path[cut]) is not { } node) continue;
+                if (TransportRouteWindows.IsStableStop(node, null)) continue;
+                if (!layBys.TryGetValue(node.Id, out var layBy) ||
+                    string.Equals(next.Source, layBy.Site, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(next.Destination, layBy.Site, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var prefix = new AgvTransportRouteWindow(next.Index, next.Source, layBy.Site,
+                    [.. next.Path.Take(cut + 1), layBy.Site], [.. next.EdgeIds.Take(cut), layBy.EntryEdge], [], false);
+                var remainder = new AgvTransportRouteWindow(next.Index + 1, layBy.Site, next.Destination,
+                    [layBy.Site, .. next.Path.Skip(cut)], [layBy.ExitEdge, .. next.EdgeIds.Skip(cut)], [], next.Final);
+                if (TryBuild(cut, prefix, remainder, $"旁停位{layBy.Site}") is { } layByDecision)
+                    return layByDecision;
+            }
         }
         return new(null, "前方没有可用且不与占用方剩余路线冲突的安全点，保持整窗等待。");
     }

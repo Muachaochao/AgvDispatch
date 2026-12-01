@@ -1097,11 +1097,20 @@ public sealed partial class DispatchTaskOrchestrator(
             {
                 var holders = await trafficResources.GetBlockingHoldersAsync(task.TaskId, blockedNow, cancellationToken);
                 var currentMap = map;
+                var sourceNode = currentMap.Graph.FindRouteNode(next.Source);
+                var nearOthers = await trafficResources.GetOthersNearRouteResourceIdsAsync(task.TaskId, cancellationToken);
+                var holderFuture = holders is null
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    : holders.SelectMany(holder => holder.RemainingRouteResourceIds).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var allowLayByCut = sourceNode is null ||
+                    !TransportRouteWindows.IsStableStop(sourceNode, null) ||
+                    sourceNode.ResourceIds.Any(resource => nearOthers.Contains(resource) || holderFuture.Contains(resource));
                 var decision = PartialWindowAdvance.Plan(windows, nextIndex, currentMap.Graph.FindRouteNode,
                     window => TransportRouteWindows.NormalizeResources([window], currentMap)[0].ResourceIds,
                     unavailableNow, holders,
                     site => (IReadOnlyCollection<string>?)currentMap.Graph.FindRouteNode(site)?.ResourceIds ?? [],
-                    retained, _stepOptions.PartialWindowMinimumEdges, occupiedEdges, currentMap.Graph.Edges);
+                    retained, _stepOptions.PartialWindowMinimumEdges, occupiedEdges, currentMap.Graph.Edges,
+                    allowLayByCut);
                 if (decision.Windows is not null)
                 {
                     windows = AttachWaitingBay(decision.Windows, nextIndex, boundBay);
