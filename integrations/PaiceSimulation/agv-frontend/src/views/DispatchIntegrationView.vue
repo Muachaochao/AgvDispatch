@@ -60,9 +60,10 @@ import {
   type ResourceRow,
 } from "@/integration/dispatch-api";
 import {
-  briefReason, businessStepLabel, businessStepNames as stepNames, callPresentation, chargingPresentation,
-  elapsedLabel, resourceLocations, resourceRows, routeTarget, secondsSince,
-  runTiming, summarizeWait, trafficWaitDetails, trafficWaitEmptyText, trafficWaitRows, vehicleTaskKind,
+  briefReason, buildContinuationCallsRequest, businessStepLabel, businessStepNames as stepNames,
+  callPresentation, canContinueSimulationCalls, chargingPresentation, elapsedLabel, resourceLocations,
+  resourceRows, routeTarget, secondsSince, runTiming, summarizeWait, trafficWaitDetails,
+  trafficWaitEmptyText, trafficWaitRows, vehicleTaskKind,
 } from "@/integration/simulation-monitor";
 import {
   mainDispatchStationId,
@@ -127,6 +128,57 @@ const scenario = ref("normal-cycle"),
   rounds = ref(1),
   targetMap = ref<number | null>(null),
   maps = ref<RoadNetSummary[]>([]);
+const continueStationPick = ref(""),
+  continueStationQueue = ref<string[]>([]),
+  continueIntervalSeconds = ref(3),
+  continueTimeoutSeconds = ref(3600),
+  continueRandomCount = ref(5);
+const configuredStationIds = computed(() =>
+  (status.value?.configuration?.stations ?? []).map(item => item.stationId),
+);
+const canContinueCalls = computed(() =>
+  actionsEnabled.value && canContinueSimulationCalls(status.value, scenarioActive.value, busy.value),
+);
+function appendContinueStation(stationId: string) {
+  if (!stationId) return;
+  if (continueStationQueue.value.length >= 500) {
+    ElMessage.warning("单批续测最多 500 个呼叫");
+    return;
+  }
+  continueStationQueue.value = [...continueStationQueue.value, stationId];
+}
+function appendRandomContinueStations() {
+  const pool = configuredStationIds.value;
+  if (!pool.length) return;
+  const limit = Math.min(Math.max(1, continueRandomCount.value), 500 - continueStationQueue.value.length);
+  const picked: string[] = [];
+  for (let i = 0; i < limit; i++) {
+    picked.push(pool[Math.floor(Math.random() * pool.length)]!);
+  }
+  continueStationQueue.value = [...continueStationQueue.value, ...picked];
+}
+function removeContinueStation(index: number) {
+  continueStationQueue.value = continueStationQueue.value.filter((_, i) => i !== index);
+}
+async function submitContinuationCalls() {
+  if (!canContinueCalls.value) return;
+  try {
+    const payload = buildContinuationCallsRequest(
+      continueStationQueue.value,
+      continueIntervalSeconds.value,
+      continueTimeoutSeconds.value,
+    );
+    await action("run", payload);
+    if (!error.value) {
+      continueStationQueue.value = [];
+      historicalReportId.value = "";
+      historicalReport.value = null;
+      if (section.value !== "monitor") section.value = "monitor";
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  }
+}
 const selectedTasks = ref<TaskRow[]>([]),
   importDialog = ref(false),
   importPreview = ref<ReturnType<typeof transportTasks> | null>(null);
@@ -1259,6 +1311,88 @@ onBeforeUnmount(() => {
         {{ status.scenario.message }}
       </p>
     </section>
+    <section
+      v-if="status?.running && !scenarioActive && (section === 'monitor' || section === 'plan' || section === 'report')"
+      class="panel continue-calls-panel"
+    >
+      <div class="panel-heading">
+        <h3>从当前时间点继续追加呼叫</h3>
+        <span class="muted">
+          保留当前仿真时钟、车辆位置、电量与历史报告，直接追加新 PLC 满箱呼叫
+        </span>
+      </div>
+      <el-space wrap>
+        <el-select
+          v-model="continueStationPick"
+          filterable
+          placeholder="选择 CNC 工位"
+          style="width: 180px"
+          :disabled="!canContinueCalls"
+        >
+          <el-option
+            v-for="stationId in configuredStationIds"
+            :key="stationId"
+            :label="stationId"
+            :value="stationId"
+          />
+        </el-select>
+        <el-button
+          :disabled="!canContinueCalls || !continueStationPick"
+          @click="appendContinueStation(continueStationPick)"
+        >加入呼叫队列</el-button>
+        <el-input-number
+          v-model="continueRandomCount"
+          :min="1"
+          :max="100"
+          :precision="0"
+          style="width: 110px"
+          aria-label="随机追加数量"
+          :disabled="!canContinueCalls"
+        />
+        <el-button
+          :disabled="!canContinueCalls"
+          @click="appendRandomContinueStations"
+        >随机追加</el-button>
+        <span class="muted">间隔秒</span>
+        <el-input-number
+          v-model="continueIntervalSeconds"
+          :min="0"
+          :max="60"
+          style="width: 105px"
+          aria-label="续测呼叫间隔秒"
+          :disabled="!canContinueCalls"
+        />
+        <span class="muted">超时秒</span>
+        <el-input-number
+          v-model="continueTimeoutSeconds"
+          :min="30"
+          :max="604800"
+          :step="300"
+          style="width: 130px"
+          aria-label="续测超时秒"
+          :disabled="!canContinueCalls"
+        />
+        <el-button
+          type="primary"
+          :loading="busy"
+          :disabled="!canContinueCalls || !continueStationQueue.length"
+          @click="submitContinuationCalls"
+        >继续追加呼叫测试（{{ continueStationQueue.length }} 单）</el-button>
+        <el-button
+          v-if="continueStationQueue.length"
+          :disabled="busy"
+          @click="continueStationQueue = []"
+        >清空队列</el-button>
+      </el-space>
+      <div v-if="continueStationQueue.length" class="continue-queue-tags" style="margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px;">
+        <el-tag
+          v-for="(stationId, idx) in continueStationQueue"
+          :key="`${stationId}-${idx}`"
+          closable
+          @close="removeContinueStation(idx)"
+        >#{{ idx + 1 }} {{ stationId }} (+{{ Math.round(idx * continueIntervalSeconds * 10) / 10 }}s)</el-tag>
+      </div>
+    </section>
     <section v-if="section === 'monitor'" class="panel calls-panel">
       <div class="panel-heading">
         <h3>呼叫进度</h3>
@@ -1598,6 +1732,9 @@ onBeforeUnmount(() => {
           >
         </div>
         <p v-if="status?.history?.length" class="muted">已从本机全部仿真实例找回 {{ status.history.length }} 份历史报告，选择后可读取原报告和回放。</p>
+        <p v-if="displayedReport?.continuation" class="muted">
+          本轮为同一隔离实例续测报告{{ displayedReport.continuedFromReportId ? `（续接自 ${displayedReport.continuedFromReportId.slice(0, 8)}）` : '' }}。
+        </p>
         <p>{{ reportBusy ? '正在读取报告' : ({ passed: "通过", failed: "失败", aborted: "已中止" } as Record<string, string>)[displayedReport?.status ?? ""] ?? displayedReport?.status ?? "暂无报告" }}</p>
         <dl v-if="displayedReport" class="report-metrics" aria-label="业务报告指标">
           <div><dt>仿真倍率</dt><dd>{{ displayedReport.simulationRate ? `${displayedReport.simulationRate}×` : '—' }}</dd></div>

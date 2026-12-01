@@ -81,6 +81,88 @@ public sealed partial class TrafficResourceManager
                         catch (JsonException) { }
                     }
                 }
+                if (step is not null && string.Equals(step.TaskId, group.Key.TaskId, StringComparison.Ordinal))
+                {
+                    var activeStep = await database.Queryable<DispatchTaskStepEntity>()
+                        .Where(item => item.TaskId == group.Key.TaskId &&
+                            item.Status == (int)DispatchTaskStepStatus.Executing)
+                        .FirstAsync(cancellationToken);
+                    if (activeStep is not null &&
+                        TransportStepTypes.Contains(activeStep.StepType) &&
+                        !string.IsNullOrWhiteSpace(activeStep.VendorTaskId))
+                    {
+                        var activeCommands = await database.Queryable<AgvCommandOutboxEntity>()
+                            .Where(item => item.StepId == activeStep.StepId &&
+                                item.CommandType == (int)AgvCommandType.Transport &&
+                                item.VendorCommandId == activeStep.VendorTaskId)
+                            .ToListAsync(cancellationToken);
+                        if (activeCommands.Count == 1)
+                        {
+                            AgvTransportCommandPayload? activePayload;
+                            try { activePayload = JsonSerializer.Deserialize<AgvTransportCommandPayload>(activeCommands[0].PayloadJson, HolderJson); }
+                            catch (JsonException) { activePayload = null; }
+                            if (activePayload is not null && activePayload.Windows.Count > 0 &&
+                                activePayload.WindowIndex >= 0 && activePayload.WindowIndex < activePayload.Windows.Count)
+                            {
+                                var activeRemaining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                foreach (var window in activePayload.Windows.Skip(activePayload.WindowIndex))
+                                    activeRemaining.UnionWith(window.ResourceIds);
+                                var activeRequest = await database.Queryable<TrafficRequestEntity>()
+                                    .Where(item => item.StepId == activeStep.StepId).FirstAsync(cancellationToken);
+                                var activeRequestOk = true;
+                                if (activeRequest is not null && !string.IsNullOrWhiteSpace(activeRequest.ResourceIds))
+                                {
+                                    try { activeRemaining.UnionWith(JsonSerializer.Deserialize<string[]>(activeRequest.ResourceIds) ?? []); }
+                                    catch (JsonException) { activeRequestOk = false; }
+                                }
+                                if (activeRequestOk)
+                                {
+                                    var taskLeases = await database.Queryable<TrafficResourceLeaseEntity>()
+                                        .Where(lease => lease.TaskId == group.Key.TaskId)
+                                        .ToListAsync(cancellationToken);
+                                    foreach (var taskLease in taskLeases) activeRemaining.Add(taskLease.ResourceId);
+                                    holders.Add(new(group.Key.VehicleId ?? "", group.Key.TaskId, group.Key.OwnerStepId, true,
+                                        blocked, activeRemaining.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
+                                        activePayload.Windows[^1].Destination,
+                                        "占用方已切换至后续运输步骤，已读取其当前活动窗口、剩余窗口及活动租约。"));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    else if (activeStep is not null &&
+                             activeStep.StepType == (int)DispatchTaskStepType.WaitForDumperReady)
+                    {
+                        var dumperRequest = await database.Queryable<TrafficRequestEntity>()
+                            .Where(item => item.StepId == activeStep.StepId).FirstAsync(cancellationToken);
+                        if (dumperRequest is not null && !string.IsNullOrWhiteSpace(dumperRequest.ResourceIds))
+                        {
+                            try
+                            {
+                                var waitingRemaining = new HashSet<string>(
+                                    JsonSerializer.Deserialize<string[]>(dumperRequest.ResourceIds) ?? [],
+                                    StringComparer.OrdinalIgnoreCase);
+                                var taskLeases = await database.Queryable<TrafficResourceLeaseEntity>()
+                                    .Where(lease => lease.TaskId == group.Key.TaskId)
+                                    .ToListAsync(cancellationToken);
+                                foreach (var taskLease in taskLeases) waitingRemaining.Add(taskLease.ResourceId);
+                                var finalDest = step.StepType == (int)DispatchTaskStepType.DeliverFullBoxToDumper &&
+                                                !string.IsNullOrWhiteSpace(step.DestinationSite)
+                                    ? step.DestinationSite
+                                    : activeStep.DestinationSite;
+                                if (waitingRemaining.Count > 0 && !string.IsNullOrWhiteSpace(finalDest))
+                                {
+                                    holders.Add(new(group.Key.VehicleId ?? "", group.Key.TaskId, group.Key.OwnerStepId, true,
+                                        blocked, waitingRemaining.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
+                                        finalDest,
+                                        "占用方正在倒料候车或等待倒料交接，已读取其全部活动租约及进倒料路径。"));
+                                    continue;
+                                }
+                            }
+                            catch (JsonException) { }
+                        }
+                    }
+                }
                 holders.Add(Unknown("占用方不是执行中的运输步骤（充电、人工、停车或收尾占用）。"));
                 continue;
             }

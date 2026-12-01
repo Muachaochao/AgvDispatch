@@ -388,5 +388,25 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(runtime.scenario['status'], 'failed')
             self.assertEqual(runtime.report['metrics']['samples'], 0)
 
+    def test_continuation_scenario_preserves_business_clock_and_links_previous_report(self):
+        with tempfile.TemporaryDirectory() as name:
+            import simulation_clock
+            runtime = Runtime(Path(name))
+            runtime.clock = simulation_clock.SimulationClock(rate=2, origin_seconds=time.time() - 600)
+            runtime.report = {'id': 'a' * 32, 'status': 'passed'}
+            runtime.scenario['continuation'] = True
+            runtime.scenario['continuedFromReportId'] = 'a' * 32
+            started_before = runtime.clock.time()
+            with patch('scenarios.Observer', side_effect=ValueError('stop after start')):
+                execute(runtime, validate_scenario({
+                    'name': 'business-calls',
+                    'calls': [{'stationId': 'CNC-001', 'atSeconds': 0}],
+                    'timeoutSeconds': 600,
+                }))
+            self.assertTrue(runtime.report['continuation'])
+            self.assertEqual(runtime.report['continuedFromReportId'], 'a' * 32)
+            self.assertGreaterEqual(runtime.report['startedAt'], started_before)
+            self.assertEqual(runtime.catalog_cache, (0, {}))
+
 
 if __name__ == '__main__': unittest.main()

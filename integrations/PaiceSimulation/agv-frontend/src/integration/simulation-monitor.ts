@@ -262,3 +262,44 @@ export function chargingPresentation(
 export function routeTarget(route?: NonNullable<DispatchTaskDetail['commands']>[number]['route']) {
   return route?.vendorSites?.at(-1) ?? route?.nodeIds?.at(-1)
 }
+
+export function canContinueSimulationCalls(
+  status: { running?: boolean; fresh?: boolean; configuration?: { stations?: { stationId: string }[] } } | null | undefined,
+  scenarioActive: boolean,
+  busy: boolean,
+) {
+  return Boolean(
+    status?.running &&
+    status?.fresh &&
+    !scenarioActive &&
+    !busy &&
+    (status.configuration?.stations?.length ?? 0) > 0,
+  )
+}
+
+export function buildContinuationCallsRequest(
+  stationIds: readonly string[],
+  intervalSeconds: number,
+  timeoutSeconds: number,
+) {
+  if (!Array.isArray(stationIds) || stationIds.length < 1 || stationIds.length > 500) {
+    throw new Error('续测呼叫队列须包含 1 至 500 个 CNC 工位。')
+  }
+  if (!Number.isFinite(intervalSeconds) || intervalSeconds < 0 || intervalSeconds > 60) {
+    throw new Error('续测呼叫间隔须为 0 至 60 秒。')
+  }
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 30 || timeoutSeconds > 604800) {
+    throw new Error('续测超时须为 30 至 604800 秒。')
+  }
+  const calls = stationIds.map((stationId, index) => {
+    if (!/^CNC-\d{3}$/.test(stationId)) {
+      throw new Error(`续测工位编号无效：${stationId}`)
+    }
+    return { stationId, atSeconds: Math.round(index * intervalSeconds * 1000) / 1000 }
+  })
+  return {
+    name: 'business-calls' as const,
+    calls,
+    timeoutSeconds,
+  }
+}

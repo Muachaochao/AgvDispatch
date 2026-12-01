@@ -1928,6 +1928,8 @@ def execute(runtime, request):
             callRows=runtime.scenario.get('callRows', []),
             simulationRate=runtime.simulation_rate,
             simulationOriginUnixMs=round(runtime.clock.origin_seconds * 1000),
+            continuation=bool(runtime.scenario.get('continuation')),
+            continuedFromReportId=runtime.scenario.get('continuedFromReportId'),
             startedAt=started, finishedAt=runtime.clock.time(), evidenceDirectory=evidence.name,
             metrics=dict(taskCount=len(tasks), completedRounds=runtime.scenario['completedRounds'],
                          durationSeconds=runtime.clock.time()-started,
@@ -1982,5 +1984,6 @@ def execute(runtime, request):
         write(runtime.root / 'simulation-report.json', report)
         runtime.report = report
         runtime.history_cache = (0, [])
+        runtime.catalog_cache = (0, {})
         runtime.guidance_cache = (runtime.clock.monotonic(), waiting_chain)
         runtime.scenario.update(status=result_status, message=message)

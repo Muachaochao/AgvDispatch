@@ -264,6 +264,7 @@ public sealed class GlobalPickupRoutePlanner(
 
     private bool IsHoldingSite(MapNode stop, ActiveMapRuntimeSnapshot map, double clearance) =>
         stop is { AllowTrafficStop: true, Type: MapNodeType.WaitingPoint } &&
+        !TransportRouteWindows.IsLayByStop(stop.Id) &&
         _holdingClearance.GetOrCreateValue(map).GetOrAdd((stop.Id, clearance),
             static (_, input) => HasHoldingClearance(input.Stop, input.Map, input.Clearance),
             (Stop: stop, Map: map.Definition, Clearance: clearance));

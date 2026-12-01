@@ -1,5 +1,5 @@
 import unittest
-from add_safe_stops import add_main_lane_pockets, add_stops, localize_split_intersections
+from add_safe_stops import add_main_lane_pockets, add_stops, localize_split_intersections, prune_main_lane_pockets
 
 
 class SafeStopTests(unittest.TestCase):
@@ -118,6 +118,29 @@ class SafeStopTests(unittest.TestCase):
         resources = dict(NEAR=dict(type='Intersection',boundary=[dict(x=1,y=1),dict(x=2,y=1),dict(x=1,y=2)]),
                          INVALID=dict(type='Intersection',boundary=[dict(x=float('nan'),y=1)]*3))
         self.assertEqual(localize_split_intersections(edge,nodes,resources),['NEAR','INVALID'])
+
+    def test_prune_main_lane_pockets_removes_unselected_pockets_and_preserves_base(self):
+        base = dict(name='Base', unit='m',
+            nodes=[dict(id='A',x=0,y=0,type='Waypoint',enabled=True,resourceIds=[]),
+                   dict(id='B',x=10,y=0,type='Waypoint',enabled=True,resourceIds=[]),
+                   dict(id='SIM-ROAD-HOLD-A',x=0,y=2,type='WaitingPoint',enabled=True,resourceIds=['SIM-STOP-SIM-ROAD-HOLD-A']),
+                   dict(id='SIM-ROAD-HOLD-B',x=10,y=2,type='WaitingPoint',enabled=True,resourceIds=['SIM-STOP-SIM-ROAD-HOLD-B'])],
+            edges=[dict(id='AB',**{'from':'A','to':'B'},enabled=True,resourceIds=[]),
+                   dict(id='SIM-ROAD-HOLD-A-IN',**{'from':'A','to':'SIM-ROAD-HOLD-A'},enabled=True,resourceIds=['SIM-STOP-SIM-ROAD-HOLD-A']),
+                   dict(id='SIM-ROAD-HOLD-A-OUT',**{'from':'SIM-ROAD-HOLD-A','to':'A'},enabled=True,resourceIds=['SIM-STOP-SIM-ROAD-HOLD-A']),
+                   dict(id='SIM-ROAD-HOLD-B-IN',**{'from':'B','to':'SIM-ROAD-HOLD-B'},enabled=True,resourceIds=['SIM-STOP-SIM-ROAD-HOLD-B']),
+                   dict(id='SIM-ROAD-HOLD-B-OUT',**{'from':'SIM-ROAD-HOLD-B','to':'B'},enabled=True,resourceIds=['SIM-STOP-SIM-ROAD-HOLD-B'])],
+            resources=[dict(id='SIM-STOP-SIM-ROAD-HOLD-A',type='Station',capacity=1),
+                       dict(id='SIM-STOP-SIM-ROAD-HOLD-B',type='Station',capacity=1)])
+        pruned, audit = prune_main_lane_pockets(base, ['SIM-ROAD-HOLD-A'], name='Pruned')
+        self.assertEqual(pruned['name'], 'Pruned')
+        self.assertEqual([n['id'] for n in pruned['nodes']], ['A', 'B', 'SIM-ROAD-HOLD-A'])
+        self.assertEqual([e['id'] for e in pruned['edges']], ['AB', 'SIM-ROAD-HOLD-A-IN', 'SIM-ROAD-HOLD-A-OUT'])
+        self.assertEqual([r['id'] for r in pruned['resources']], ['SIM-STOP-SIM-ROAD-HOLD-A'])
+        self.assertEqual(audit['keptPocketCount'], 1)
+        self.assertEqual(audit['removedPocketCount'], 1)
+        with self.assertRaises(ValueError):
+            prune_main_lane_pockets(base, ['SIM-ROAD-HOLD-UNKNOWN'])
 
 
 if __name__=='__main__':unittest.main()

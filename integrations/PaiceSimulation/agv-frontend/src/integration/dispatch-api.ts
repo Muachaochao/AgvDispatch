@@ -42,6 +42,9 @@ export interface DispatchStatus {
     intervalSeconds: number;
     stationIds: string[];
     calls: { stationId: string; atSeconds: number; vehicleId: null }[];
+    continuation?: boolean;
+    batchNumber?: number;
+    continuedFromReportId?: string | null;
   } | null;
   error?: string;
   message?: string;
@@ -81,6 +84,8 @@ export interface DispatchReport {
     name?: string;
     rootName?: string;
     simulationRate?: number;
+    continuation?: boolean;
+    continuedFromReportId?: string | null;
     startedAt?: number;
     finishedAt?: number;
     status?: string;

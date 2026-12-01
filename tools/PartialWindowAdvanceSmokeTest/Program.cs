@@ -151,4 +151,52 @@ var pocketBodyBlocked = PartialWindowAdvance.Plan(layByWindows, 1, id => layByNo
     LayByResourcesOf, blockedL3, [layByHolder], LayByParking,
     occupiedEdges: new HashSet<string>(["P-IN"], StringComparer.OrdinalIgnoreCase), edges: layByEdges);
 Check(pocketBodyBlocked.Windows is null, "旁停位入口边有车体占位时不得切入该旁停位");
+
+// B07-R14: prefer main-lane safe stop over farther lay-by pocket, block pocket-to-pocket hops, and block lay-by cuts when uncontested.
+var uncontestedLayBy = PartialWindowAdvance.Plan(layByWindows, 1, id => layByNodes.GetValueOrDefault(id),
+    LayByResourcesOf, blockedL3, [layByHolder], LayByParking, edges: layByEdges, allowLayByCut: false);
+Check(uncontestedLayBy.Windows is null, "当前安全点未被他车争用时（allowLayByCut=false），禁止无故切入旁停位");
+
+var mixedNodes = new Dictionary<string, MapNode>(layByNodes, StringComparer.OrdinalIgnoreCase)
+{
+    ["J1"] = new("J1", 1, 0, MapNodeType.WaitingPoint, true, ["X-J1"]) { AllowTrafficStop = true },
+    ["SIM-ROAD-HOLD-J2"] = new("SIM-ROAD-HOLD-J2", 2, 2, MapNodeType.WaitingPoint, true, ["SIM-STOP-J2"])
+        { AllowTrafficStop = true, AllowDumperWaiting = false, AllowChargingWaiting = false, AllowTransitThrough = false },
+};
+var mixedEdges = new Dictionary<string, MapEdge>(layByEdges, StringComparer.OrdinalIgnoreCase)
+{
+    ["P2-IN"] = new("P2-IN", "J2", "SIM-ROAD-HOLD-J2", 2, 1, false, true, ["LP2-IN"]),
+    ["P2-OUT"] = new("P2-OUT", "SIM-ROAD-HOLD-J2", "J2", 2, 1, false, true, ["LP2-OUT"]),
+};
+IReadOnlyList<string> MixedResourcesOf(AgvTransportRouteWindow window) =>
+    window.Path.SelectMany(site => mixedNodes[site].ResourceIds)
+        .Concat(window.EdgeIds.SelectMany(edge => mixedEdges[edge].ResourceIds))
+        .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+IReadOnlyCollection<string> MixedParking(string site) => mixedNodes.TryGetValue(site, out var n) ? n.ResourceIds : [];
+var preferMainLane = PartialWindowAdvance.Plan(layByWindows, 1, id => mixedNodes.GetValueOrDefault(id),
+    MixedResourcesOf, blockedL3, [layByHolder], MixedParking, edges: mixedEdges, allowLayByCut: true);
+Check(preferMainLane.Windows is { Count: 3 } && preferMainLane.Windows[1].Destination == "J1",
+    "前方同时存在主路安全点与更远旁停位时，优先推进至主路安全点而非拐入旁停位");
+
+var pocketHopNodes = new Dictionary<string, MapNode>(layByNodes, StringComparer.OrdinalIgnoreCase)
+{
+    ["SIM-ROAD-HOLD-J2"] = new("SIM-ROAD-HOLD-J2", 2, 2, MapNodeType.WaitingPoint, true, ["SIM-STOP-J2"])
+        { AllowTrafficStop = true, AllowDumperWaiting = false, AllowChargingWaiting = false, AllowTransitThrough = false },
+};
+var pocketHopEdges = new Dictionary<string, MapEdge>(layByEdges, StringComparer.OrdinalIgnoreCase)
+{
+    ["P2-IN"] = new("P2-IN", "J2", "SIM-ROAD-HOLD-J2", 2, 1, false, true, ["LP2-IN"]),
+    ["P2-OUT"] = new("P2-OUT", "SIM-ROAD-HOLD-J2", "J2", 2, 1, false, true, ["LP2-OUT"]),
+};
+IReadOnlyList<string> HopResourcesOf(AgvTransportRouteWindow window) =>
+    window.Path.SelectMany(site => pocketHopNodes[site].ResourceIds)
+        .Concat(window.EdgeIds.SelectMany(edge => pocketHopEdges[edge].ResourceIds))
+        .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+IReadOnlyCollection<string> HopParking(string site) => pocketHopNodes.TryGetValue(site, out var n) ? n.ResourceIds : [];
+var fromPocket = new AgvTransportRouteWindow(1, "SIM-ROAD-HOLD-J1", "J3",
+    ["SIM-ROAD-HOLD-J1", "J1", "J2", "J3"], ["P-OUT", "E2", "E3"], [], true);
+fromPocket = fromPocket with { ResourceIds = HopResourcesOf(fromPocket) };
+var pocketToPocket = PartialWindowAdvance.Plan([issued, fromPocket], 1, id => pocketHopNodes.GetValueOrDefault(id),
+    HopResourcesOf, blockedL3, [layByHolder], HopParking, edges: pocketHopEdges, allowLayByCut: true);
+Check(pocketToPocket.Windows is null, "车辆已在旁停位内时，禁止连续切入下一个旁停位");
 Console.WriteLine($"PartialWindowAdvanceSmokeTest (total): {passed} checks passed");

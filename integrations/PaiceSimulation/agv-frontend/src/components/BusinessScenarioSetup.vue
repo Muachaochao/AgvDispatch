@@ -164,7 +164,7 @@ async function start() {
    <el-table-column prop="detail" label="详细信息" />
   </el-table>
   <el-alert v-if="status?.error" :title="status.error" type="error" :closable="false" />
-  <p v-if="status?.running" class="muted">环境运行中。九步进度和 PLC 条件见下方任务详情，重新配置前请先停止隔离环境。</p>
+<p v-if="status?.running" class="muted">环境运行中。当前批次结束后可在下方「从当前时间点继续追加呼叫」保留现场继续测试；如需更换方案或重置初始状态，请先停止隔离环境。</p>
  </section>
 </template>
 <style scoped>

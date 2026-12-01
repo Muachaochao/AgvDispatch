@@ -165,6 +165,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:5271/api/dispatch/experiments `
 
 GET `/api/simulation`、`/tasks`、`/tasks/{id}`、`/snapshot`、`/resources`、`/report` 读取隔离环境。POST `/api/simulation/start`、`/stop` 管理隔离后台，`/scheme-start` 提交已保存方案 ID，`/run` 提交页面选中的场景及轮次，`/abort` 中止场景后续编排。所有写操作使用页面显式按钮，操作期间禁用重复提交，操作失败展示后台原因。面板显示仿真实例名称与最后成功观察时间。
 
+当隔离环境仍在运行（`running=true`）、设备观测新鲜（`fresh=true`）且上一轮场景已结束（`scenario.status` 不为 `running` / `pending`）时，页面提供「从当前时间点继续追加呼叫」入口。操作者可在不停止、不重建隔离环境的前提下，保留当前仿真时间点、车辆实际位置、电量及上一轮报告，从当前实例已配置的 CNC 工位中按顺序追加 1 至 500 个满箱呼叫（支持同工位重复追加、配置呼叫间隔秒数 `0–60` 与超时秒数 `30–604800`），通过现有 `POST /api/simulation/run` 以 `name: "business-calls"` 发起续测。若上一轮存在未闭合任务、设备未处于空载闭合状态或观测过期，后台拒绝续测并保留原现场，页面展示后台错误原因。
+
 代理仅接受上述固定路由以及主工程读取所需的 `/api/simulation`。原生 Java API 的 JWT 只发往 `/api`，主工程代理通过独立 fetch 调用。既有工程数据库、现场车辆通信配置与 5199 日常入口由主工程管理。
 
 ## 运行监控与报告回放
@@ -187,6 +189,8 @@ GET `/api/simulation`、`/tasks`、`/tasks/{id}`、`/snapshot`、`/resources`、
 报告页可选择已保存的历史报告，载入对应地图与观察时间轴，按帧播放、暂停或拖动时间轴查看车辆和任务。支持 WebM 编码的浏览器可从时间轴导出视频。地图缺失时保留车辆位置和任务采样，显示来源提示。无采样的报告显示「本轮没有可回放的观察采样」。
 
 报告页的状态检查、历史报告和时间轴各允许最多 55 秒等待主工程响应。等待时间轴超限时显示「读取回放时间轴超时，请稍后点击“载入时间轴”重试。」离开报告页或切换报告仍可中断已离开的视图请求。
+
+同一隔离实例续测完成后，新报告独立保存并记录 `continuation` 与 `continuedFromReportId`，上一轮报告继续保留在历史报告列表中，互不覆盖。
 
 `GET /api/dispatch/main/simulation/replay?id=<报告编号>` 只读转发至主工程的 `/api/simulation/replay`，`id` 必填且为 32 位十六进制编号。返回 `id`、`timeline`、该轮 `map` 及可选 `mapMessage`、`sampled`。报告不存在、源文件不可读或采样超出范围时展示主工程错误。原有报告格式和导航命令保持兼容。
 
