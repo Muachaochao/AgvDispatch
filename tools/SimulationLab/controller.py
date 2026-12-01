@@ -2020,8 +2020,31 @@ class Runtime:
             if self.settings['TaskCreation']['AutomaticCreationEnabled'] and any(call.get('vehicleId') for call in request.get('calls', [])):
                 raise ValueError('PLC自动接单由正式调度选择车辆，呼叫计划不能指定车辆。')
             total_units = len(request['calls']) if request['name'] in ('custom-calls', 'dispatch-backlog', 'business-calls') else request['rounds']
+            previous_report = getattr(self, 'report', None)
+            previous_report_id = previous_report.get('id') if isinstance(previous_report, dict) else None
+            continued_from = previous_report_id if previous_report_id and request['name'] in ('custom-calls', 'dispatch-backlog', 'business-calls') else None
+            started_at = self.clock.time()
+            if request['name'] == 'business-calls' and continued_from:
+                previous_plan = getattr(self, 'business_plan', None)
+                previous_batch = int(previous_plan.get('batchNumber', 1)) if isinstance(previous_plan, dict) else 1
+                calls = request['calls']
+                station_ids = sorted({call['stationId'] for call in calls})
+                interval = calls[1]['atSeconds'] - calls[0]['atSeconds'] if len(calls) >= 2 else 0
+                self.business_plan = dict(
+                    seed=0,
+                    count=len(calls),
+                    intervalSeconds=interval,
+                    stationIds=station_ids,
+                    calls=list(calls),
+                    continuation=True,
+                    batchNumber=previous_batch + 1,
+                    continuedFromReportId=continued_from,
+                    continuedAtBusinessTime=started_at,
+                )
+                self.catalog_cache = (0, {})
             self.scenario = dict(id=uuid.uuid4().hex, status='running', completedRounds=0, totalRounds=total_units,
-                                 startedAt=self.clock.time(), message='核对初态', **request)
+                                 startedAt=started_at, continuation=bool(continued_from),
+                                 continuedFromReportId=continued_from, message='核对初态', **request)
             self.worker = threading.Thread(target=execute, args=(self, request), daemon=True); self.worker.start()
         return self.status()
 

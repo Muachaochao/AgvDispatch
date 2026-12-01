@@ -312,19 +312,65 @@ def add_main_lane_pockets(source, clearance=1.5, spacing=6.0, lateral_offset=1.8
                         originalEdgesUnchanged=True, existingCoordinatesUnchanged=True)
 
 
+def prune_main_lane_pockets(source, keep_ids, name=None):
+    keep = set(keep_ids)
+    pockets = {n['id'] for n in source['nodes'] if str(n.get('id', '')).startswith('SIM-ROAD-HOLD-')}
+    missing = sorted(keep - pockets)
+    if missing:
+        raise ValueError('Unknown lay-by pocket ids: ' + ', '.join(missing[:10]))
+    removed = sorted(pockets - keep)
+    removed_set = set(removed)
+    removed_resources = {'SIM-STOP-' + pid for pid in removed_set}
+    result = copy.deepcopy(source)
+    if name:
+        result['name'] = name
+    result['nodes'] = [n for n in result['nodes'] if n.get('id') not in removed_set]
+    result['edges'] = [e for e in result['edges']
+                       if e.get('from') not in removed_set and e.get('to') not in removed_set]
+    result['resources'] = [r for r in result['resources'] if r.get('id') not in removed_resources]
+    kept_sorted = sorted(keep)
+    audit = dict(
+        scope='Simulation graph only; not physical site acceptance',
+        operation='prune-main-lane-pockets',
+        originalNodeCount=len(source['nodes']),
+        originalPocketCount=len(pockets),
+        keptPocketCount=len(kept_sorted),
+        removedPocketCount=len(removed),
+        keptPockets=kept_sorted,
+        removedPockets=removed,
+        resultingNodeCount=len(result['nodes']),
+        resultingEdgeCount=len(result['edges']),
+        resultingResourceCount=len(result['resources']),
+        originalNonPocketTopologyUnchanged=True,
+    )
+    return result, audit
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--map', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--main-lanes', action='store_true')
+    parser.add_argument('--spacing', type=float, default=12.0)
+    parser.add_argument('--keep-pockets', type=Path, default=None)
+    parser.add_argument('--name', type=str, default=None)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     raw = args.map.read_bytes()
-    make = add_main_lane_pockets if args.main_lanes else add_stops
-    updated, audit = make(json.loads(raw.decode('utf-8-sig')))
+    source_map = json.loads(raw.decode('utf-8-sig'))
+    if args.keep_pockets is not None:
+        keep_ids = [line.strip() for line in args.keep_pockets.read_text(encoding='utf-8').splitlines() if line.strip()]
+        updated, audit = prune_main_lane_pockets(source_map, keep_ids, name=args.name)
+    elif args.main_lanes:
+        updated, audit = add_main_lane_pockets(source_map, spacing=args.spacing)
+        if args.name:
+            updated['name'] = args.name
+    else:
+        updated, audit = add_stops(source_map)
     audit['sourceSha256'] = hashlib.sha256(raw).hexdigest()
     encoded = json.dumps(updated, ensure_ascii=False, indent=2).encode('utf-8')
     audit['mapSha256'] = hashlib.sha256(encoded).hexdigest()
     (args.output/'map.json').write_bytes(encoded)
     (args.output/'safe-stop-audit.json').write_text(json.dumps(audit,ensure_ascii=False,indent=2),encoding='utf-8')
-    print(json.dumps(dict(addedStops=len(audit['addedStops']), output=str(args.output))))
+    count = audit.get('keptPocketCount', len(audit.get('addedStops', [])))
+    print(json.dumps(dict(stops=count, output=str(args.output))))
