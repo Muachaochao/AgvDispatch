@@ -16,6 +16,7 @@ for _p in (str(CAD_MAP_DIR), str(SIM_LAB_DIR), str(WEB_LAB_DIR)):
 
 import build_oneway_loop as builder
 from controller import Runtime
+from schemes import SchemeStore
 
 
 def _synthetic_b07_scheme() -> dict:
@@ -226,6 +227,68 @@ class OnewayLoopBuilderTests(unittest.TestCase):
         validated = runtime._validate_configuration(cfg)
         self.assertEqual(validated["rollingWindow"]["maximumEdges"], 3)
         self.assertEqual(validated["dumper"]["waitingSites"], list(builder.EXTERNAL_SAFETY_BAYS))
+
+    def test_pdf_aligned_overrides_speed_voltage_handover_and_dual_chargers(self):
+        base = _synthetic_b07_scheme()
+        rolling = {
+            "minimumEdges": 2,
+            "maximumEdges": 6,
+            "boundary": "FarthestWithinMaximum",
+            "mergeMaximumEdges": 12,
+            "appendWhileMoving": True,
+        }
+        scheme, map_meta, map_audit, window_audit = builder.build_oneway_loop_scheme(
+            base,
+            rolling_window=rolling,
+            main_lane_speed_limit=1.0,
+            operation_seconds=56.0,
+            travel_cost_percent_per_meter=0.018,
+            voltage_curve=[dict(p) for p in builder.PDF_DC48V_CURVE],
+            allow_all_vehicles_both_chargers=True,
+            initial_batteries={"AGV-01": 68.0, "AGV-02": 85.0, "AGV-03": 23.0, "AGV-04": 24.0, "AGV-05": 32.0},
+        )
+        self.assertTrue(map_audit["passed"], map_audit)
+        self.assertTrue(window_audit["passed"], window_audit)
+        self.assertGreater(map_meta["upgradedSpeedEdgeCount"], 0)
+        cfg = scheme["configuration"]
+        main_edges = [e for e in cfg["mapDefinition"]["edges"] if e.get("laneRole") in builder.MAIN_SPEED_ROLES]
+        self.assertTrue(all(e["speedLimit"] == 1.0 for e in main_edges))
+        self.assertEqual(cfg["rollingWindow"]["maximumEdges"], 6)
+        self.assertEqual(cfg["rollingWindow"]["mergeMaximumEdges"], 12)
+        by_id = {v["id"]: v for v in cfg["vehicles"]}
+        self.assertEqual(by_id["AGV-03"]["batteryPercent"], 23.0)
+        self.assertEqual(by_id["AGV-04"]["batteryPercent"], 24.0)
+        for vehicle in cfg["vehicles"]:
+            self.assertEqual(vehicle["operationSeconds"], 56.0)
+            self.assertEqual(vehicle["travelCostPercentPerMeter"], 0.018)
+            self.assertEqual(vehicle["voltageCurve"][-1]["voltage"], 54.0)
+        for site in cfg["chargingPriorityTest"]["sites"]:
+            self.assertEqual(set(site["allowedVehicleIds"]), {v["id"] for v in cfg["vehicles"]})
+        runtime = Runtime.__new__(Runtime)
+        validated = runtime._validate_configuration(cfg)
+        self.assertEqual(validated["rollingWindow"]["mergeMaximumEdges"], 12)
+        baseline_scheme, *_ = builder.build_oneway_loop_scheme(base)
+        self.assertNotEqual(scheme["id"], baseline_scheme["id"])
+        self.assertLess(scheme["updatedAt"], 10_000_000_000)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            store_file = Path(tmp) / "schemes-pdf.json"
+            store_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "selectedRoot": None,
+                        "selectedSchemeId": None,
+                        "recentInstances": [],
+                        "schemes": [scheme],
+                        "deletedSchemeIds": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            loaded = SchemeStore._read_state(store_file)
+            self.assertEqual(loaded["schemes"][0]["id"], scheme["id"])
 
     def test_real_b07_scheme_if_present(self):
         schemes_path = Path(r"F:\ChaoChao\上位机软件开发项目\AGV\DispatchingSystem\artifacts\simulation-center\schemes-current.json")

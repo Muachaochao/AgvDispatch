@@ -102,6 +102,7 @@ class DeviceTwin:
             'SimulationAppendRollingWindowWhileMoving', False) is True
         self.navigation_tail = None
         self.moving_append_boundaries = set()
+        self.continuous_chain_segments = set()
         self.loaded = False
         self.memory = bytearray(MEMORY_BYTES)
         for station in self.station_definitions():
@@ -365,6 +366,7 @@ class DeviceTwin:
             tid = item['task_id']
             if self.tasks[tid] in (6, 7):
                 self.moving_append_boundaries.discard(tid)
+                self.continuous_chain_segments.discard(tid)
                 self.current_speed_mps = 0.0
                 self.queue.task_done()
                 continue
@@ -377,6 +379,7 @@ class DeviceTwin:
             if predecessor is not None and self.tasks.get(predecessor) != 4:
                 self.tasks[tid] = 6
                 self.moving_append_boundaries.discard(tid)
+                self.continuous_chain_segments.discard(tid)
                 self.current_speed_mps = 0.0
                 self.queue.task_done()
                 continue
@@ -462,9 +465,11 @@ class DeviceTwin:
                     self.consume_battery(seconds=0.1)
             self.distance_meters += moved_meters
             self.consume_battery(distance=moved_meters)
-            carry_speed = (tid in self.moving_append_boundaries and
+            carry_speed = ((tid in self.moving_append_boundaries or
+                            tid in self.continuous_chain_segments) and
                            self.tasks[tid] == 2 and not self.obstacle and not self.paused)
             self.moving_append_boundaries.discard(tid)
+            self.continuous_chain_segments.discard(tid)
             if not carry_speed:
                 self.current_speed_mps = 0.0
             if self.tasks[tid] not in (6, 7):
@@ -806,6 +811,9 @@ class DeviceTwin:
             for index, item in enumerate(items):
                 if self.allow_moving_append and previous_id is not None:
                     item = dict(item, append_predecessor=previous_id)
+                if (index < len(items) - 1 and not item.get('operation')
+                        and (cancel_from is None or index + 1 < cancel_from)):
+                    self.continuous_chain_segments.add(item['task_id'])
                 self.tasks[item['task_id']]=1
                 if cancel_from is not None:
                     self.task_chain_position[item['task_id']] = (index, cancel_from)

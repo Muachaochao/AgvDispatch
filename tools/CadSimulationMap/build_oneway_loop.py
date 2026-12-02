@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 MAIN_LANE_ROLES = ("eastbound", "westbound", "northbound", "southbound")
+MAIN_SPEED_ROLES = frozenset((*MAIN_LANE_ROLES, "northbound-two-way", "southbound-two-way"))
 DUAL_LANE_MARKER = "DUAL-LANE-B07-V5"
 STOP_TYPES = {"Station", "WaitingPoint", "ChargingPoint", "Intersection"}
 
@@ -82,6 +83,12 @@ DEFAULT_ROLLING_WINDOW = {
     "appendWhileMoving": True,
 }
 
+PDF_DC48V_CURVE = (
+    {"percent": 0.0, "voltage": 44.0},
+    {"percent": 25.0, "voltage": 47.0},
+    {"percent": 100.0, "voltage": 54.0},
+)
+
 
 def _box_resource(
     resource_id: str,
@@ -119,6 +126,7 @@ def build_oneway_loop_map(
     name: str = "B07单向循环三安全位窗口3地图",
     keep_extra_laybys: bool = False,
     mouth_clearance_meters: float = 1.2,
+    main_lane_speed_limit: float | None = None,
 ) -> tuple[dict, dict]:
     """Transform a B07 dual-lane map into the one-way loop map and return (map, metadata)."""
     result = copy.deepcopy(source_map)
@@ -146,9 +154,15 @@ def build_oneway_loop_map(
     resources = {r["id"]: r for r in result.get("resources", [])}
 
     oneway_edge_count = 0
+    upgraded_speed_edge_count = 0
     for edge in result["edges"]:
         role = edge.get("laneRole")
         edge.setdefault("resourceIds", [])
+        if edge.get("speedLimit") is None:
+            edge["speedLimit"] = 0.75
+        if main_lane_speed_limit is not None and role in MAIN_SPEED_ROLES:
+            edge["speedLimit"] = float(main_lane_speed_limit)
+            upgraded_speed_edge_count += 1
         if role in MAIN_LANE_ROLES:
             edge["bidirectional"] = False
             lane_res = f"LANE-{edge['id']}"
@@ -295,6 +309,8 @@ def build_oneway_loop_map(
 
     meta = {
         "onewayMainEdgeCount": oneway_edge_count,
+        "upgradedSpeedEdgeCount": upgraded_speed_edge_count,
+        "mainLaneSpeedLimit": main_lane_speed_limit,
         "removedNodeCount": len(removed_nodes),
         "externalSafetyBays": list(EXTERNAL_SAFETY_BAYS),
         "externalSafetyBayAnchors": bay_anchors,
@@ -627,10 +643,21 @@ def build_oneway_loop_scheme(
     map_name: str = "B07单向循环三安全位窗口3地图",
     downstream_admission_capacity: int = 5,
     rolling_window: dict | None = None,
+    main_lane_speed_limit: float | None = None,
+    operation_seconds: float | None = None,
+    travel_cost_percent_per_meter: float | None = None,
+    voltage_curve: list[dict] | None = None,
+    allow_all_vehicles_both_chargers: bool = False,
+    initial_batteries: dict[str, float] | None = None,
+    output_scheme_id: str | None = None,
 ) -> tuple[dict, dict, dict, dict]:
     """Derive a complete SimulationCenter scheme from a baseline B07 scheme."""
     base_cfg = base_scheme["configuration"]
-    new_map, map_meta = build_oneway_loop_map(base_cfg["mapDefinition"], name=map_name)
+    new_map, map_meta = build_oneway_loop_map(
+        base_cfg["mapDefinition"],
+        name=map_name,
+        main_lane_speed_limit=main_lane_speed_limit,
+    )
     rw = copy.deepcopy(rolling_window or DEFAULT_ROLLING_WINDOW)
     map_audit, window_audit = audit_oneway_loop_map(new_map, rolling_window=rw)
 
@@ -652,8 +679,11 @@ def build_oneway_loop_scheme(
         charging["returnToStandbyAfterCharging"] = False
         charging["defaultStandbySiteId"] = ""
         charging["waitingSiteIds"] = list(EXTERNAL_SAFETY_BAYS)
+        all_vehicle_ids = [v["id"] for v in cfg["vehicles"]]
         for index, site in enumerate(charging.get("sites", [])):
             site["exitSiteId"] = EXTERNAL_SAFETY_BAYS[index % len(EXTERNAL_SAFETY_BAYS)]
+            if allow_all_vehicles_both_chargers:
+                site["allowedVehicleIds"] = list(all_vehicle_ids)
 
     legacy_start_map = {
         "WAIT-01": EXTERNAL_SAFETY_BAYS[0],
@@ -667,6 +697,14 @@ def build_oneway_loop_scheme(
             raise ValueError(f"重复的车辆初始位置: {origin}")
         vehicle["initialSite"] = origin
         used_starts.add(origin)
+        if operation_seconds is not None:
+            vehicle["operationSeconds"] = float(operation_seconds)
+        if travel_cost_percent_per_meter is not None:
+            vehicle["travelCostPercentPerMeter"] = float(travel_cost_percent_per_meter)
+        if voltage_curve is not None:
+            vehicle["voltageCurve"] = copy.deepcopy(voltage_curve)
+        if initial_batteries and vehicle["id"] in initial_batteries:
+            vehicle["batteryPercent"] = float(initial_batteries[vehicle["id"]])
 
     map_hash = hashlib.sha256(
         json.dumps(new_map, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -678,11 +716,36 @@ def build_oneway_loop_scheme(
         "definitionHash": map_hash,
     }
 
-    scheme_id = uuid.uuid5(uuid.NAMESPACE_URL, f"b07-oneway-loop:{map_hash}").hex
+    if output_scheme_id is not None:
+        scheme_id = output_scheme_id
+    else:
+        config_fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "mapHash": map_hash,
+                    "schemeName": scheme_name,
+                    "rollingWindow": rw,
+                    "admission": downstream_admission_capacity,
+                    "vehicles": [
+                        (
+                            v["id"],
+                            v.get("initialSite"),
+                            v.get("batteryPercent"),
+                            v.get("operationSeconds"),
+                            v.get("travelCostPercentPerMeter"),
+                        )
+                        for v in cfg["vehicles"]
+                    ],
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        scheme_id = uuid.uuid5(uuid.NAMESPACE_URL, f"b07-oneway-loop:{config_fingerprint}").hex
     scheme_record = {
         "id": scheme_id,
         "name": scheme_name,
-        "updatedAt": int(time.time() * 1000),
+        "updatedAt": round(time.time(), 3),
         "mapName": map_name,
         "mapId": "",
         "mapVersionId": "",
@@ -796,6 +859,15 @@ def main() -> None:
     parser.add_argument("--scheme-id", required=True, help="Baseline scheme ID to transform")
     parser.add_argument("--out-dir", required=True, help="Output artifact directory")
     parser.add_argument("--admission", type=int, default=5, help="Downstream admission capacity (default: matches five configured vehicles)")
+    parser.add_argument("--main-lane-speed", type=float, default=None, help="Override main-lane speedLimit in m/s (e.g. 1.0)")
+    parser.add_argument("--min-edges", type=int, default=DEFAULT_ROLLING_WINDOW["minimumEdges"])
+    parser.add_argument("--max-edges", type=int, default=DEFAULT_ROLLING_WINDOW["maximumEdges"])
+    parser.add_argument("--merge-max-edges", type=int, default=DEFAULT_ROLLING_WINDOW["mergeMaximumEdges"])
+    parser.add_argument("--pdf-aligned", action="store_true", help="Align 48V curve, 56s jack ops (~120s total handover), 0.018%/m battery drain, dual-low initial SoC, and shared dual-charger access")
+    parser.add_argument("--scheme-name", default=None)
+    parser.add_argument("--map-name", default=None)
+    parser.add_argument("--output-scheme-id", default=None, help="Explicit 32-hex scheme ID for output file")
+    parser.add_argument("--scheme-filename", default="schemes-b07-oneway-loop-20261202.json")
     args = parser.parse_args()
 
     schemes_data = json.loads(Path(args.schemes_file).read_text(encoding="utf-8-sig"))
@@ -804,9 +876,41 @@ def main() -> None:
     if base_scheme is None:
         raise SystemExit(f"Scheme not found: {args.scheme_id}")
 
+    rolling_window = {
+        "minimumEdges": args.min_edges,
+        "maximumEdges": args.max_edges,
+        "boundary": "FarthestWithinMaximum",
+        "mergeMaximumEdges": args.merge_max_edges,
+        "appendWhileMoving": True,
+    }
+    kwargs = dict(
+        downstream_admission_capacity=args.admission,
+        rolling_window=rolling_window,
+        main_lane_speed_limit=args.main_lane_speed,
+    )
+    if args.scheme_name:
+        kwargs["scheme_name"] = args.scheme_name
+    if args.map_name:
+        kwargs["map_name"] = args.map_name
+    if args.output_scheme_id:
+        kwargs["output_scheme_id"] = args.output_scheme_id
+    if args.pdf_aligned:
+        kwargs.update(
+            operation_seconds=56.0,
+            travel_cost_percent_per_meter=0.018,
+            voltage_curve=[dict(p) for p in PDF_DC48V_CURVE],
+            allow_all_vehicles_both_chargers=True,
+            initial_batteries={
+                "AGV-01": 68.0,
+                "AGV-02": 85.0,
+                "AGV-03": 23.0,
+                "AGV-04": 24.0,
+                "AGV-05": 32.0,
+            },
+        )
     scheme_record, map_meta, map_audit, window_audit = build_oneway_loop_scheme(
         base_scheme,
-        downstream_admission_capacity=args.admission,
+        **kwargs,
     )
 
     out_dir = Path(args.out_dir)
@@ -818,8 +922,19 @@ def main() -> None:
     (out_dir / "configuration.json").write_text(
         json.dumps(cfg, ensure_ascii=False), encoding="utf-8"
     )
-    (out_dir / "schemes-b07-oneway-loop-20261202.json").write_text(
-        json.dumps({"schemes": [scheme_record]}, ensure_ascii=False), encoding="utf-8"
+    (out_dir / args.scheme_filename).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "selectedRoot": None,
+                "selectedSchemeId": None,
+                "recentInstances": [],
+                "schemes": [scheme_record],
+                "deletedSchemeIds": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
     )
     (out_dir / "map-audit.json").write_text(
         json.dumps({"meta": map_meta, "audit": map_audit}, ensure_ascii=False, indent=2), encoding="utf-8"

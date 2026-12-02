@@ -304,6 +304,42 @@ class DeviceNetworkTests(unittest.IsolatedAsyncioTestCase):
             driver.cancel()
             await asyncio.gather(driver, return_exceptions=True)
 
+    async def test_single_chain_carries_speed_across_straight_edges_and_stops_at_turn_or_operation(self):
+        car = self.f.car
+        car.nodes['LM1']['x'], car.nodes['LM1']['y'] = 0.3, 0.0
+        car.nodes['LM2']['x'], car.nodes['LM2']['y'] = 0.6, 0.0
+        car.nodes['LM3'] = dict(id='取货B', agvSiteId='LM3', x=0.6, y=0.3)
+        car.nodes['LM4'] = dict(id='取货C', agvSiteId='LM4', x=0.6, y=0.6)
+        base_edge = dict(car.edges['LM0', 'LM1'][0], speedLimit=1.0)
+        car.edges['LM0', 'LM1'] = (base_edge, False)
+        car.edges['LM1', 'LM2'] = (dict(base_edge, id='E12', **{'from': 'LM1', 'to': 'LM2'}), False)
+        car.edges['LM2', 'LM3'] = (dict(base_edge, id='E23', **{'from': 'LM2', 'to': 'LM3'}), False)
+        car.edges['LM3', 'LM4'] = (dict(base_edge, id='E34', **{'from': 'LM3', 'to': 'LM4'}), False)
+        car.speed_scale = 1.0
+        car.acceleration = 2.0
+        car.operation_seconds = 0.05
+        chain = {'move_task_list': [
+            dict(task_id='seg1', source_id='LM0', id='LM1'),
+            dict(task_id='seg2', source_id='LM1', id='LM2'),
+            dict(task_id='seg3', source_id='LM2', id='LM3', operation='JackLoad'),
+            dict(task_id='seg4', source_id='LM3', id='LM4'),
+        ]}
+        self.assertEqual(0, (await self.request(3066, chain))['ret_code'])
+        driver = asyncio.create_task(car.drive())
+        try:
+            await self.wait_until(lambda: car.tasks['seg4'] == 4, 'Multi-segment chain did not finish', timeout=5)
+            self.assertEqual('LM4', car.station)
+            self.assertEqual(0.0, car.current_speed_mps)
+        finally:
+            driver.cancel()
+            await asyncio.gather(driver, return_exceptions=True)
+        events = [json.loads(line) for line in (self.f.root / 'device-events.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+        starts = {e['task_id']: e['entry_speed_mps'] for e in events if e.get('kind') == 'movement-start'}
+        self.assertEqual(0.0, starts['seg1'])
+        self.assertGreater(starts['seg2'], 0.0)
+        self.assertEqual(0.0, starts['seg3'])
+        self.assertEqual(0.0, starts['seg4'])
+
     async def test_near_vehicle_blocks_motion_and_resumes_when_clear(self):
         car = self.f.car
         car.nodes['LM1']['x'] = 5
