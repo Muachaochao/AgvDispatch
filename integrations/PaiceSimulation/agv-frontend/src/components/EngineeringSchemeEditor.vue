@@ -18,6 +18,13 @@ type Configuration = {
   dumper: { dumpingSite: string; waitingSite: string; waitingSites?: string[]; resourceId: string }
   inspectionSite: string
   downstreamAdmissionCapacity?: number
+  rollingWindow?: {
+    minimumEdges: number
+    maximumEdges: number
+    boundary: 'NearestSafeStop' | 'FarthestWithinMaximum'
+    mergeMaximumEdges?: number
+    appendWhileMoving: boolean
+  }
 }
 const scheme = ref(''), name = ref(''), stationId = ref(''), error = ref(''), notice = ref('')
 const configuration = ref<Configuration | null>(null)
@@ -30,7 +37,7 @@ const selectedSite = ref('')
 const showSignals = ref(false)
 const mapTab = ref<'preview' | 'points'>('preview')
 const schemeCount = computed(() => props.status?.schemes?.length ?? 0)
-let originalConfiguration: Pick<Configuration, 'stations' | 'plcSignalTable' | 'downstreamAdmissionCapacity'> | undefined
+let originalConfiguration: Pick<Configuration, 'stations' | 'plcSignalTable' | 'downstreamAdmissionCapacity' | 'rollingWindow'> | undefined
 const locked = computed(() => busy.value || props.status?.running || ['starting', 'stopping'].includes(props.status?.phase ?? ''))
 const station = computed(() => configuration.value?.stations.find(row => row.stationId === stationId.value))
 const bindings = computed(() => new Map(configuration.value?.plcSignalTable.stations.map(row => [row.stationId, row])))
@@ -54,6 +61,64 @@ const admissionValue = computed({
   set: value => {
     if (configuration.value) configuration.value.downstreamAdmissionCapacity = value
   },
+})
+function ensureRollingWindow() {
+  if (!configuration.value) return undefined
+  if (!configuration.value.rollingWindow) {
+    configuration.value.rollingWindow = {
+      minimumEdges: 2,
+      maximumEdges: 12,
+      boundary: 'NearestSafeStop',
+      appendWhileMoving: false,
+    }
+  }
+  return configuration.value.rollingWindow
+}
+const windowMinEdges = computed({
+  get: () => configuration.value?.rollingWindow?.minimumEdges ?? 2,
+  set: value => {
+    const rw = ensureRollingWindow()
+    if (!rw) return
+    rw.minimumEdges = Math.max(1, Math.min(100, Math.round(value || 1)))
+    if (rw.maximumEdges < rw.minimumEdges) rw.maximumEdges = rw.minimumEdges
+  },
+})
+const windowMaxEdges = computed({
+  get: () => configuration.value?.rollingWindow?.maximumEdges ?? 12,
+  set: value => {
+    const rw = ensureRollingWindow()
+    if (!rw) return
+    rw.maximumEdges = Math.max(rw.minimumEdges, Math.min(1000, Math.round(value || rw.minimumEdges)))
+  },
+})
+const windowBoundary = computed({
+  get: () => configuration.value?.rollingWindow?.boundary ?? 'NearestSafeStop',
+  set: value => {
+    const rw = ensureRollingWindow()
+    if (rw) rw.boundary = value
+  },
+})
+const windowMergeMaxEdges = computed({
+  get: () => configuration.value?.rollingWindow?.mergeMaximumEdges ?? 0,
+  set: value => {
+    const rw = ensureRollingWindow()
+    if (rw) rw.mergeMaximumEdges = Math.max(0, Math.min(1000, Math.round(value || 0)))
+  },
+})
+const windowAppendWhileMoving = computed({
+  get: () => configuration.value?.rollingWindow?.appendWhileMoving ?? false,
+  set: value => {
+    const rw = ensureRollingWindow()
+    if (rw) rw.appendWhileMoving = Boolean(value)
+  },
+})
+const rollingWindowSummary = computed(() => {
+  const rw = configuration.value?.rollingWindow
+  if (!rw) return '沿用系统默认'
+  const boundaryLabel = rw.boundary === 'FarthestWithinMaximum' ? '上限内最远切点' : '最近安全点'
+  const appendLabel = rw.appendWhileMoving ? '仿真行驶中追加' : '停稳切窗'
+  const mergeLabel = rw.mergeMaximumEdges === 0 ? ' · 不跨窗合并' : rw.mergeMaximumEdges ? ` · 合并上限 ${rw.mergeMaximumEdges} 段` : ''
+  return `${rw.minimumEdges}–${rw.maximumEdges} 段 · ${boundaryLabel} · ${appendLabel}${mergeLabel}`
 })
 const markers = computed<EngineeringPoint[]>(() => {
   const config = configuration.value
@@ -159,6 +224,7 @@ function beginEditing() {
     stations: config.stations.map(row => ({ ...row })),
     plcSignalTable: config.plcSignalTable,
     downstreamAdmissionCapacity: config.downstreamAdmissionCapacity,
+    rollingWindow: config.rollingWindow ? { ...config.rollingWindow } : undefined,
   }
   name.value = (props.status?.schemes?.find(row => row.id === scheme.value)?.name ?? '').slice(0, 73).trimEnd() + ' · 配置副本'
   editing.value = true
@@ -334,6 +400,11 @@ async function save() {
             <dd>{{ admissionValue ? `${admissionValue} 单` : '不限' }}</dd>
             <p v-if="admissionValue">派车去取箱时占用名额，返箱收尾后释放。</p>
           </div>
+          <div>
+            <dt>滚动路权窗口</dt>
+            <dd>{{ rollingWindowSummary }}</dd>
+            <p v-if="configuration.rollingWindow?.appendWhileMoving">仅在隔离仿真环境允许行驶中追加下一窗口，真车模式仍要求停稳切窗。</p>
+          </div>
         </dl>
         <div class="engineering-summary-action">
           <el-button type="primary" plain :disabled="locked" @click="beginEditing">编辑配置</el-button>
@@ -366,6 +437,26 @@ async function save() {
               <el-input-number v-model="admissionValue" :min="0" :max="Math.max(1, vehicles.length)" :step="1"
                 :disabled="locked" aria-label="取箱到收尾的并行上限" />
               <small class="admission-help">填 0 表示关闭这层限流。正数最多不超过 {{ vehicles.length }} 单，派车取箱后占用名额，返箱收尾后释放。倒料区进车容量仍单独计算。</small>
+            </el-form-item>
+            <el-form-item label="滚动窗口最小边数">
+              <el-input-number v-model="windowMinEdges" :min="1" :max="100" :step="1" :disabled="locked" aria-label="滚动窗口最小边数" />
+            </el-form-item>
+            <el-form-item label="滚动窗口最大边数">
+              <el-input-number v-model="windowMaxEdges" :min="windowMinEdges" :max="1000" :step="1" :disabled="locked" aria-label="滚动窗口最大边数" />
+            </el-form-item>
+            <el-form-item label="切窗边界策略">
+              <el-select v-model="windowBoundary" :disabled="locked" aria-label="切窗边界策略">
+                <el-option value="FarthestWithinMaximum" label="上限内最远切点" />
+                <el-option value="NearestSafeStop" label="最近安全点" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="跨窗合并上限">
+              <el-input-number v-model="windowMergeMaxEdges" :min="0" :max="1000" :step="1" :disabled="locked" aria-label="跨窗合并上限" />
+              <small class="admission-help">填 0 关闭跨窗合并，严格按设定窗口边数分段申请，便于后车贴近跟车。</small>
+            </el-form-item>
+            <el-form-item label="仿真行驶中追加窗口">
+              <el-switch v-model="windowAppendWhileMoving" :disabled="locked" aria-label="仿真行驶中追加窗口" />
+              <small class="admission-help">开启后，隔离仿真中下一窗口资源已空闲时可在行驶中续发，无需停稳切窗；真车模式仍按停稳切窗执行。</small>
             </el-form-item>
           </div>
           <p v-if="issues.length">请先处理点位检查中的异常，再保存方案。</p>

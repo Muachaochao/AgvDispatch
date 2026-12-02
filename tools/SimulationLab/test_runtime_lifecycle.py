@@ -200,6 +200,27 @@ class LifecycleTests(unittest.TestCase):
             self.assertLessEqual(settings['Map']['PositionStaleSeconds'], 300)
             self.assertEqual(settings['DispatchTaskSteps']['RollingWindowHardMaximumEdges'], 40)
 
+    def test_scheme_rolling_window_writes_dispatch_task_step_options(self):
+        with tempfile.TemporaryDirectory() as name, patch('controller.WORKSPACE', Path(name)):
+            source = fixture(Path(name))
+            runtime = Runtime(source)
+            configuration = runtime._default_configuration(2)
+            configuration['rollingWindow'] = {
+                'minimumEdges': 2,
+                'maximumEdges': 3,
+                'boundary': 'FarthestWithinMaximum',
+                'mergeMaximumEdges': 0,
+                'appendWhileMoving': True,
+            }
+            runtime.configure(configuration)
+            steps = runtime.settings['DispatchTaskSteps']
+            self.assertEqual(steps['RollingWindowMinimumEdges'], 2)
+            self.assertEqual(steps['RollingWindowMaximumEdges'], 3)
+            self.assertEqual(steps['RollingWindowBoundary'], 'FarthestWithinMaximum')
+            self.assertEqual(steps['RollingWindowMergeMaximumEdges'], 0)
+            self.assertTrue(steps['SimulationAppendRollingWindowWhileMoving'])
+            self.assertEqual(steps['RollingWindowHardMaximumEdges'], 40)
+
     def test_clone_rejects_running_instance_and_nonloopback_saved_endpoint(self):
         with tempfile.TemporaryDirectory() as name, patch('controller.WORKSPACE', Path(name)):
             root = fixture(Path(name)); runtime = Runtime(root)

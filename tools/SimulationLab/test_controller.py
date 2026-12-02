@@ -15,6 +15,14 @@ from test_runtime_lifecycle import SOURCE_PLC_TABLE
 
 
 class SimulationTests(unittest.TestCase):
+    def test_json_write_streams_without_changing_replay_document(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'task-details.json'
+            value = {'tasks': [{'id': index, 'path': ['A', 'B', index]} for index in range(1000)]}
+            write(path, value)
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')), value)
+            self.assertFalse(list(path.parent.glob(path.name + '.*.tmp')))
+
     def test_saved_scenario_waits_for_a_fresh_sample_and_submits_once(self):
         runtime = Runtime.__new__(Runtime)
         runtime.abort = threading.Event()
@@ -220,6 +228,37 @@ class SimulationTests(unittest.TestCase):
         for value in (True, -1, 9, 1.5, '3'):
             payload['downstreamAdmissionCapacity'] = value
             with self.assertRaises(ValueError): runtime._validate_configuration(payload)
+
+    def test_rolling_window_is_validated_and_saved_with_configuration(self):
+        runtime = Runtime.__new__(Runtime)
+        payload = self.custom_payload()
+        self.assertNotIn('rollingWindow', runtime._validate_configuration(payload))
+        payload['rollingWindow'] = {
+            'minimumEdges': 2,
+            'maximumEdges': 3,
+            'boundary': 'FarthestWithinMaximum',
+            'mergeMaximumEdges': 0,
+            'appendWhileMoving': True,
+        }
+        normalized = runtime._validate_configuration(payload)['rollingWindow']
+        self.assertEqual(normalized, {
+            'minimumEdges': 2,
+            'maximumEdges': 3,
+            'boundary': 'FarthestWithinMaximum',
+            'mergeMaximumEdges': 0,
+            'appendWhileMoving': True,
+        })
+        for bad in (
+            {'minimumEdges': 0},
+            {'minimumEdges': 4, 'maximumEdges': 3},
+            {'boundary': 'Unknown'},
+            {'mergeMaximumEdges': -1},
+            {'appendWhileMoving': 'yes'},
+            {'unknownField': 1},
+        ):
+            payload['rollingWindow'] = bad
+            with self.assertRaises(ValueError):
+                runtime._validate_configuration(payload)
 
     def test_charging_priority_configuration_resolves_map_points_and_resources(self):
         runtime = object.__new__(Runtime)

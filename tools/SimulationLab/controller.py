@@ -62,8 +62,12 @@ def read(path):
 def write(path, value):
     path = Path(path)
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
     try:
+        # Stream the document instead of first materializing one very large JSON string.
+        # Replay task details can contain tens of thousands of route receipts; the old
+        # json.dumps(...) approach could exhaust memory at the final evidence write.
+        with temporary.open('w', encoding='utf-8', newline='\n') as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
         for attempt in range(20):
             try:
                 temporary.replace(path)
@@ -990,7 +994,7 @@ class Runtime:
         return table
 
     def _validate_configuration(self, payload):
-        if not isinstance(payload, dict) or set(payload) - {'name', 'mapDefinition', 'stations', 'vehicles', 'dumper', 'inspectionSite', 'plcSignalTable', 'mapIdentity', 'downstreamAdmissionCapacity', 'chargingPriorityTest'}:
+        if not isinstance(payload, dict) or set(payload) - {'name', 'mapDefinition', 'stations', 'vehicles', 'dumper', 'inspectionSite', 'plcSignalTable', 'mapIdentity', 'downstreamAdmissionCapacity', 'chargingPriorityTest', 'rollingWindow'}:
             raise ValueError('新实例配置包含未知字段。')
         navigation = copy.deepcopy(payload.get('mapDefinition'))
         if not isinstance(navigation, dict) or not all(isinstance(navigation.get(key), list) for key in ('nodes', 'edges', 'resources')):
@@ -1221,6 +1225,7 @@ class Runtime:
                                                     station_sites={station['pickupSite'] for station in normalized_stations},
                                                     dumper_waiting_sites=set(waiting_sites),
                                                     dumping_site=dumping, inspection_site=inspection)
+        rolling_window = self._validate_rolling_window(payload.get('rollingWindow'))
         result = dict(name=payload.get('name') or navigation.get('name') or 'custom-simulation',
                     mapDefinition=navigation, stations=normalized_stations,
                     vehicles=normalized_vehicles, dumper=dict(dumpingSite=dumping, waitingSite=waiting, waitingSites=waiting_sites, resourceId=resource_id),
@@ -1231,7 +1236,36 @@ class Runtime:
                 from make_round8_variants import validate_charging_exit_turn_clearance
                 validate_charging_exit_turn_clearance(navigation, charging, waiting_sites, normalized_vehicles)
             result['chargingPriorityTest'] = charging
+        if rolling_window is not None:
+            result['rollingWindow'] = rolling_window
         return result
+
+    @classmethod
+    def _validate_rolling_window(cls, value):
+        if value is None:
+            return None
+        if not isinstance(value, dict) or set(value) - {'minimumEdges', 'maximumEdges', 'boundary', 'mergeMaximumEdges', 'appendWhileMoving'}:
+            raise ValueError('滚动窗口配置包含未知字段。')
+        minimum = value.get('minimumEdges', 2)
+        if type(minimum) is not int or not 1 <= minimum <= 100:
+            raise ValueError('滚动窗口最小边数须为 1 至 100 的整数。')
+        maximum = value.get('maximumEdges', max(minimum, 12))
+        if type(maximum) is not int or not minimum <= maximum <= 1000:
+            raise ValueError('滚动窗口最大边数须为不小于最小边数且不超过 1000 的整数。')
+        boundary = value.get('boundary', 'NearestSafeStop')
+        if boundary not in ('NearestSafeStop', 'FarthestWithinMaximum'):
+            raise ValueError('滚动窗口切点策略必须是 NearestSafeStop 或 FarthestWithinMaximum。')
+        append_while_moving = value.get('appendWhileMoving', False)
+        if type(append_while_moving) is not bool:
+            raise ValueError('行驶中追加窗口开关必须为布尔值。')
+        normalized = dict(minimumEdges=minimum, maximumEdges=maximum, boundary=boundary,
+                          appendWhileMoving=append_while_moving)
+        if 'mergeMaximumEdges' in value and value['mergeMaximumEdges'] is not None:
+            merge_max = value['mergeMaximumEdges']
+            if type(merge_max) is not int or not 0 <= merge_max <= 1000:
+                raise ValueError('跨窗合并上限须为 0 至 1000 的整数，0 表示关闭跨窗合并。')
+            normalized['mergeMaximumEdges'] = merge_max
+        return normalized
 
     @classmethod
     def _validate_charging_priority(cls, value, nodes, resources, vehicles, *,
@@ -1578,7 +1612,9 @@ class Runtime:
             source, lab, settings, web, _ = validate_root(self.template_root)
             from runtime_release import current_release, verify_release
             release = current_release(WORKSPACE)
-            moving_append = os.environ.get('AGV_SIMULATION_APPEND_ROLLING_WINDOW') == '1'
+            rolling_window = configuration.get('rollingWindow')
+            moving_append = bool((rolling_window or {}).get('appendWhileMoving')) or (
+                os.environ.get('AGV_SIMULATION_APPEND_ROLLING_WINDOW') == '1')
             fingerprint = configuration_fingerprint(configuration, simulation_rate, release, selection_timeout, moving_append)
             if self._reusable_instance(fingerprint):
                 # Same scheme, same rate, same program and never started: keep the instance instead of
@@ -1684,9 +1720,21 @@ class Runtime:
             # dumper-queue detours can still expose one 34-edge chain, so the
             # simulation ceiling is 40: high enough to keep the legitimate route,
             # still far below the 75-81 edge whole-route windows R17 exists to stop.
-            settings['DispatchTaskSteps'] = dict(settings.get('DispatchTaskSteps') or {},
-                                                  RollingWindowHardMaximumEdges=40,
-                                                  SimulationAppendRollingWindowWhileMoving=moving_append)
+            step_updates = dict(
+                RollingWindowHardMaximumEdges=max(
+                    40,
+                    (rolling_window or {}).get('maximumEdges', 0),
+                    (rolling_window or {}).get('mergeMaximumEdges') or 0,
+                ),
+                SimulationAppendRollingWindowWhileMoving=moving_append,
+            )
+            if rolling_window is not None:
+                step_updates['RollingWindowMinimumEdges'] = rolling_window['minimumEdges']
+                step_updates['RollingWindowMaximumEdges'] = rolling_window['maximumEdges']
+                step_updates['RollingWindowBoundary'] = rolling_window['boundary']
+                if 'mergeMaximumEdges' in rolling_window:
+                    step_updates['RollingWindowMergeMaximumEdges'] = rolling_window['mergeMaximumEdges']
+            settings['DispatchTaskSteps'] = dict(settings.get('DispatchTaskSteps') or {}, **step_updates)
             if selection_timeout is not None:
                 steps = settings['DispatchTaskSteps']
                 default_timeout = steps.get('SelectAgvTimeoutSeconds', 300)

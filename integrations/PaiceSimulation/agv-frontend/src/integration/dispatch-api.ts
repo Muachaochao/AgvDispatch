@@ -57,6 +57,13 @@ export interface DispatchStatus {
     dumper?: { dumpingSite: string; waitingSite: string; waitingSites?: string[]; resourceId: string };
     inspectionSite?: string;
     downstreamAdmissionCapacity?: number;
+    rollingWindow?: {
+      minimumEdges: number;
+      maximumEdges: number;
+      boundary: 'NearestSafeStop' | 'FarthestWithinMaximum';
+      mergeMaximumEdges?: number;
+      appendWhileMoving: boolean;
+    } | null;
     plcSignalTable?: { fileName?: string; sha256?: string; sourceLabel?: string };
     mapIdentity?: {
       mapId?: string;

@@ -16,6 +16,12 @@ from device_controls import PLC_DEFAULTS
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'WebSingleVehicleLab'))
 from footprint import swept_rectangles_overlap, vehicle_extents
 
+
+def _file_sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
 NAMES = ('business-calls', 'normal-cycle', 'simultaneous-calls', 'custom-calls', 'dispatch-backlog', 'disconnect-reconnect',
          'plc-delay', 'plc-recovery', 'service-restart', 'resume-recovery', 'vendor-cancel-return',
          'response-loss', 'road-block-recovery', 'obstacle-auto-detour',
@@ -700,6 +706,7 @@ def execute(runtime, request):
     execution_configuration['plcSignalTable'] = plc_signal_table
     write(evidence / 'execution-configuration.json', execution_configuration)
     checks = []
+    final_write_errors = []
     tasks = {}
     observer = None
     fault_observed = False
@@ -1886,17 +1893,23 @@ def execute(runtime, request):
     except Exception as error:
         message = str(error); checks.append(dict(name='场景执行', status='failed', detail=message))
     finally:
+        def final_write(name, value):
+            try:
+                write(evidence / name, value)
+            except (MemoryError, OSError, TypeError, ValueError) as error:
+                final_write_errors.append(dict(file=name, error=type(error).__name__, detail=str(error)))
+
         all_details = getattr(observer, 'seen_details', {}) if observer else {}
         if observer and getattr(observer, 'last_details', None):
-            write(evidence / 'last-task-details.json', observer.last_details)
+            final_write('last-task-details.json', observer.last_details)
         if all_details:
-            write(evidence / 'all-task-details.json', all_details)
-        write(evidence / 'task-summary.json', summarize_tasks(all_details))
-        write(evidence / 'final-device-observation.json', runtime.device())
+            final_write('all-task-details.json', all_details)
+        final_write('task-summary.json', summarize_tasks(all_details))
+        final_write('final-device-observation.json', runtime.device())
         from simulation_reports import guidance
         waiting_chain = guidance(getattr(observer, 'last_details', {}) or {}, runtime.device())
         version_end = runtime.version_comparison.refresh() if hasattr(runtime, 'version_comparison') else None
-        if version_end: write(evidence / 'version-end.json', version_end)
+        if version_end: final_write('version-end.json', version_end)
         queue_metrics = read(evidence / 'queue-summary.json') if (evidence / 'queue-summary.json').exists() else {}
         energy_forecasts = []
         if getattr(runtime, 'settings', {}).get('DispatchEnergy', {}).get('Mode') in ('Observe', 'Enforce'):
@@ -1912,6 +1925,11 @@ def execute(runtime, request):
                         trigger=item.get('trigger', 'assignment'), currentSite=item.get('currentSite')))
             except (sqlite3.Error, ValueError, KeyError, TypeError):
                 energy_forecasts = []
+        if final_write_errors:
+            checks.append(dict(name='最终证据文件完整写入', status='failed',
+                               detail='；'.join(f"{item['file']}={item['error']}" for item in final_write_errors)))
+            result_status = 'failed'
+            message = '最终证据文件未能完整写入。'
         report = dict(id=runtime.scenario['id'], name=request['name'], status=result_status, message=message, checks=checks,
             firstFailure=next((str(item['detail']) for item in checks if item['status'] == 'failed'), None),
             waitingChain=waiting_chain, versionComparison=version_start,
@@ -1942,6 +1960,8 @@ def execute(runtime, request):
                          obstacleAutoDetourSends=auto_detour_sends,
                          **{key:queue_metrics[key] for key in ('maximumWaitingTasks','maximumActiveTasks','maximumDuePlanCalls','maximumBusyWaitingTasks', 'downstreamAdmissionCapacity', 'maximumAdmissionWaitingTasks') if key in queue_metrics}),
             violations=observer.violations if observer else [], scope='正式后台 + 回环Robokit/S7合成模型；碰撞按车辆长宽与朝向的旋转矩形包络检查，并保留5厘米合成余量；超时可发现长期等待，不构成死锁/公平性证明；不代替现场固件、机械及安全验收。')
+        if final_write_errors:
+            report['evidenceWriteErrors'] = final_write_errors
         # Capture only this run's committed release audits; historical replay never queries the database.
         try:
             from datetime import datetime, timezone
@@ -1979,7 +1999,8 @@ def execute(runtime, request):
         except (OSError, ValueError, TypeError, sqlite3.Error) as error:
             report['replayTrafficAuditError'] = str(error)
         write(evidence / 'report.json', report)
-        files = [dict(path=p.name, sha256=hashlib.sha256(p.read_bytes()).hexdigest(), bytes=p.stat().st_size) for p in sorted(evidence.iterdir()) if p.is_file()]
+        files = [dict(path=p.name, sha256=_file_sha256(p), bytes=p.stat().st_size)
+                 for p in sorted(evidence.iterdir()) if p.is_file()]
         write(evidence / 'manifest.json', files)
         write(runtime.root / 'simulation-report.json', report)
         runtime.report = report

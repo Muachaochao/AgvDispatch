@@ -127,6 +127,7 @@ async function start() {
     <summary>地图与业务绑定 · {{ stations.length }} 个工位</summary>
     <p>{{ draft?.configuration?.mapIdentity?.sourceName }} · {{ draft?.configuration?.mapIdentity?.definitionHash }}</p>
     <p>倒料点 {{ draft?.configuration?.dumper?.dumpingSite }} · 等待位 {{ draft?.configuration?.dumper?.waitingSites?.join('、') || draft?.configuration?.dumper?.waitingSite }} · 准入容量 {{ draft?.configuration?.downstreamAdmissionCapacity ?? '沿用配置' }}</p>
+    <p v-if="draft?.configuration?.rollingWindow">滚动窗口 {{ draft.configuration.rollingWindow.minimumEdges }}–{{ draft.configuration.rollingWindow.maximumEdges }} 段 · {{ draft.configuration.rollingWindow.boundary === 'FarthestWithinMaximum' ? '上限内最远切点' : '最近安全点' }} · {{ draft.configuration.rollingWindow.appendWhileMoving ? '仿真行驶中追加' : '停稳切窗' }}</p>
     <p>PLC 点表 {{ draft?.configuration?.plcSignalTable?.fileName }} · {{ draft?.configuration?.plcSignalTable?.sha256 }}</p>
     <el-table :data="stations" max-height="240"><el-table-column prop="stationId" label="工位" /><el-table-column prop="pickupSite" label="取返箱点" /></el-table>
    </details>

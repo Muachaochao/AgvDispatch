@@ -248,9 +248,17 @@ export interface SimulationChargingPriorityTest {
   estimatedApproachWaitSeconds?: number;
   sites: SimulationChargingSiteConfiguration[];
 }
+export interface SimulationRollingWindowConfiguration {
+  minimumEdges: number;
+  maximumEdges: number;
+  boundary: 'NearestSafeStop' | 'FarthestWithinMaximum';
+  mergeMaximumEdges?: number;
+  appendWhileMoving: boolean;
+}
 export interface SimulationConfigureRequest {
   downstreamAdmissionCapacity?: number;
   chargingPriorityTest?: SimulationChargingPriorityTest;
+  rollingWindow?: SimulationRollingWindowConfiguration;
   name: string; mapDefinition: SimulationMapDefinition; stations: SimulationStationConfiguration[];
   vehicles: SimulationVehicleConfiguration[];
   dumper: { dumpingSite: string; waitingSite: string; waitingSites?: string[]; resourceId: string };
@@ -379,6 +387,7 @@ export interface SimulationStatus {
   configuration?: {
     downstreamAdmissionCapacity?: number;
     chargingPriorityTest?: SimulationChargingPriorityTest | null;
+    rollingWindow?: SimulationRollingWindowConfiguration | null;
     stations: SimulationStationConfiguration[]; vehicles: SimulationVehicleConfiguration[]; inspectionSite: string;
     dumper: { dumpingSite: string; waitingSite: string; waitingSites?: string[]; resourceId: string }; mapName: string;
     plcSignalTable?: SimulationPlcSignalTable | null;
