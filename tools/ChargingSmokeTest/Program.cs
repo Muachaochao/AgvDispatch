@@ -72,11 +72,24 @@ await normal.CyclesAsync(2);
 Check(normal.Current.Phase == ChargingPhase.AwaitingStop && normal.Port.Navigations.Count == 1,
     "positive charging current prevents exit even when the Charging flag is false");
 normal.Battery(80, false, -2);
+normal.Port.BlockExit = true;
+await normal.CyclesAsync(2);
+Check(normal.Current.Phase == ChargingPhase.AwaitingStop && normal.Port.Leases.Count == 1 &&
+    normal.Port.Navigations.Count == 1, "no reachable shared exit retains bay and sends nothing");
+normal.Port.BlockExit = false;
+normal.Port.AlternateExit = "J0552";
 await normal.UntilAsync(s => s.Phase == ChargingPhase.Exiting);
 Check(normal.Current.Phase == ChargingPhase.Exiting,
     "commissioned negative discharge current with Charging false confirms charging has stopped");
 Check(normal.Port.Leases.Count == 1, "charge bay remains reserved during vehicle exit");
-normal.Arrive("EXIT");
+Check(normal.Current.Site!.ExitSiteId=="J0552" && normal.Current.Route!.ExitPath[^1]=="J0552",
+    "alternate exit is persisted before dispatch and used for arrival");
+normal.Arrive("J0552");
+Check(!ChargingWaitingSitePolicy.RotatingChoices(["J0608"],(_,_)=>true).Any(),"last shared slot protected");
+Check(ChargingWaitingSitePolicy.RotatingChoices(["J0608","J0552"],(_,remaining)=>remaining=="J0552").SetEquals(["J0608"]),
+    "second waiting car preserves only reachable exit");
+Check(ChargingWaitingSitePolicy.RotatingChoices(["J0608","J0552","J0476"],(_,_)=>false).Count==0,
+    "free pockets without a viable departure do not qualify");
 await normal.UntilAsync(s => s.Phase == ChargingPhase.Completed);
 Check(normal.Port.Leases.Count == 0 && normal.Port.ReleaseCount == 1 && normal.Service.AllowsNewBusiness("A"),
     "only completed exit with physical arrival releases the bay and vehicle");
@@ -687,6 +700,12 @@ sealed class FakePort(FakeClock clock) : IChargingRuntimePort
     public Task<string?> ValidateAsync(ChargingSession session, bool requireStopped, CancellationToken ct) =>
         Task.FromResult(ValidationError ?? (requireStopped && !Stopped ? "Vehicle is still moving; no physical stationary proof" : null));
     public bool IsAt(string vehicleId, string siteId) => Sites.GetValueOrDefault(vehicleId) == siteId;
+    public bool BlockExit;
+    public string? AlternateExit;
+    public Task<ChargingSession?> PlanExitAsync(ChargingSession session, CancellationToken ct) =>
+        Task.FromResult<ChargingSession?>(BlockExit ? null : AlternateExit is null ? session : session with {
+            Site=session.Site! with {ExitSiteId=AlternateExit},
+            Route=session.Route! with {ExitPath=[session.Site!.ChargingSiteId,AlternateExit]} });
     public Task<bool> ReserveAsync(ChargingSession session, CancellationToken ct)
     {
         if (Leases.TryGetValue(session.Site!.ResourceId, out var owner) && owner != session.SessionId) return Task.FromResult(false);

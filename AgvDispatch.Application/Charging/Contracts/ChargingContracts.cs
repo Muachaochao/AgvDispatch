@@ -286,6 +286,7 @@ public interface IChargingRuntimePort
     Task<int> ReleasePassedApproachAsync(ChargingSession session, CancellationToken ct) => Task.FromResult(0);
     // B07-FIX C8: exit roads are not held while charging; they are acquired as ordinary traffic once the
     // stop is verified. False keeps the session in AwaitingStop (no Hold) until the exit route is free.
+    Task<ChargingSession?> PlanExitAsync(ChargingSession session, CancellationToken ct) => Task.FromResult<ChargingSession?>(session);
     Task<bool> AcquireExitAsync(ChargingSession session, CancellationToken ct) => Task.FromResult(true);
     // B07-FIX C1: after the vehicle stands at the exit, the return road is leased and the charging bay released.
     // False keeps the session at the exit (no Hold) until the return road is free.

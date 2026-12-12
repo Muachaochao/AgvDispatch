@@ -87,6 +87,41 @@ using (var fixture = await Fixture.Create(2))
 
 using (var fixture = await Fixture.Create())
 {
+    await fixture.Call("EXIT", 10, -2);
+    await fixture.Call("MAIN", 90, -5);
+    await fixture.Observe("EXIT", 10, true, resources: ["R", "S"], source: "SIM-ROAD-HOLD-CAD2-J0552");
+    fixture.Clock.Now = fixture.Clock.Now.AddSeconds(1);
+    await fixture.Observe("MAIN", 90, true, resources: ["R", "S"]);
+    Check(!(await fixture.Acquire("MAIN", ["R", "S"])).Acquired, "new through request waits for earlier pocket exit");
+    Check((await fixture.Acquire("EXIT", ["R", "S"])).Acquired, "junction FIFO and road priority cannot veto each other");
+    await fixture.Manager.ReleaseTaskAsync("EXIT", default);
+    Check((await fixture.Acquire("MAIN", ["R", "S"])).Acquired, "through vehicle proceeds on release");
+}
+
+using (var fixture = await Fixture.Create())
+{
+    string[] shared = ["R", "S"];
+    await fixture.Call("DUMP", 100, -5);
+    await fixture.Call("RETURN", 120, -6);
+    await fixture.Observe("DUMP", 100, true, resources: shared);
+    fixture.Clock.Now = fixture.Clock.Now.AddSeconds(1);
+    await fixture.Manager.RecordRouteAsync(new("CHARGE-B-EXIT", "CHARGE-B", "V-B", "CHARGE-02", "SIM-ROAD-HOLD-CAD2-J0608",
+        [], shared, true, "stopped on bay") { MapId = "M", MapVersionId = "V" }, default);
+    fixture.Clock.Now = fixture.Clock.Now.AddSeconds(1);
+    await fixture.Observe("RETURN", 120, true, resources: shared);
+    Task<TrafficReservationResult> Exit() =>
+        fixture.Manager.TryAcquireAsync("CHARGE-B-EXIT", "CHARGE-B", "V-B", shared, default);
+    Check(!(await Exit()).Acquired && (await fixture.Acquire("DUMP", shared)).Acquired, "older dumper request proceeds before exit");
+    await fixture.Manager.ReleaseTaskAsync("DUMP", default);
+    Check(!(await fixture.Acquire("RETURN", shared)).Acquired && (await Exit()).Acquired,
+        "queued charging exit precedes new higher priority return across both resources");
+    Check(!(await fixture.Acquire("RETURN", shared)).Acquired, "return cannot enter while exit holds corridor");
+    await fixture.Manager.ReleaseTaskAsync("CHARGE-B", default);
+    Check((await fixture.Acquire("RETURN", shared)).Acquired, "return proceeds after corridor release");
+}
+
+using (var fixture = await Fixture.Create())
+{
     const string pocket = "SIM-ROAD-HOLD-CAD2-J0956";
     await fixture.Call("POCKET", 90, -20);
     await fixture.Call("PASSER", 10, -10);

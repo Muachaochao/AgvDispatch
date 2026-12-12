@@ -58,6 +58,37 @@ public sealed partial class ChargingRuntimePort
         return (node,resource.Id);
     }
 
+    private async Task<HashSet<string>?> SharedWaitingChoices(ChargingSession session,IReadOnlySet<string> unavailable,CancellationToken ct)
+    {
+        var chargers=options.Sites.Where(UsesSharedExit).ToArray();
+        if(chargers.Length==0)return null;
+        var shared=dispatch!.GetDumperWaitingSites().Select(id=>Node(id)?.Id).ToHashSet();
+        var pending=await resources.GetOthersNearRouteResourceIdsAsync(session.SessionId,ct);
+        var free=new Dictionary<string,MapNode>(StringComparer.OrdinalIgnoreCase);
+        foreach(var id in options.WaitingSiteIds)
+            if(await WaitingPoint(id,session.VehicleId,ct) is {} point && shared.Contains(point.Node.Id) &&
+               point.Node.AllowChargingWaiting==true && !unavailable.Contains(point.ResourceId) &&
+               !pending.Contains(point.ResourceId) && !OccupiedByOther(session.VehicleId,point.Node))
+                free[point.ResourceId]=point.Node;
+        var active=chargers.Where(site=>unavailable.Contains(site.ResourceId)).ToArray();
+        bool CanDepart(string parking,string remaining)
+        {
+            if(active.Length==0)return true;
+            foreach(var site in active)
+            {
+                var vehicle=vehicles.GetAll().FirstOrDefault(snapshot=>Node(snapshot.CurrentStation??"")?.Id==Node(site.ChargingSiteId)?.Id);
+                if(vehicle is null)continue;
+                var projected=unavailable.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                projected.Remove(site.ResourceId);
+                projected.Add(parking);
+                if(planner.PlanForVehicle(site.ChargingSiteId,free[remaining].AgvSiteId!,projected,vehicle.VehicleId)
+                    is {Nodes.Count:>=2})return true;
+            }
+            return false;
+        }
+        return ChargingWaitingSitePolicy.RotatingChoices(free.Keys,CanDepart);
+    }
+
     public async Task<ChargingWaitingRoute?> PlanWaitingAsync(ChargingSession session,CancellationToken ct)
     {
         ChargingWaitingRoute? Fail(string reason){waitingPlanFailures[session.VehicleId]=reason;return null;}
@@ -101,6 +132,12 @@ public sealed partial class ChargingRuntimePort
             waitingPlanFailures.TryRemove(session.VehicleId,out _);
             return null;
         }
+        var permitted=await SharedWaitingChoices(session,unavailable,ct);
+        if(permitted is not null)
+        {
+            sites.RemoveAll(site=>!permitted.Contains(site.ResourceId));
+            if(sites.Count==0)return Fail("保留满箱候车和离桩通道，当前没有可证明能继续周转的空闲等桩位。");
+        }
         var predictedWait=session.SiteEstimates.Where(site=>site.StartInSeconds.HasValue)
             .Select(site=>site.StartInSeconds!.Value).DefaultIfEmpty(0).Min();
         if(!evacuatingPickup && predictedWait==0 && vehicle.BatteryPercent<=options.CriticalBatteryPercent)
@@ -125,7 +162,10 @@ public sealed partial class ChargingRuntimePort
             candidates.Add(new(current.MapId,current.VersionId,route.Nodes.Select(id=>Node(id)!.AgvSiteId!).ToArray(),parking,
                 route.ResourceIds.Append(parking).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),route.Cost));
         }
-        var best=candidates.OrderBy(route=>route.Cost).ThenBy(route=>route.Path[^1],StringComparer.Ordinal).FirstOrDefault();
+        var best=candidates.OrderBy(route=>permitted is not null && options.Sites.Any(site=>
+                Node(site.ExitSiteId)?.Id==Node(route.Path[^1])?.Id && unavailable.Contains(site.ResourceId)))
+            .ThenBy(route=>permitted is not null && options.Sites.Any(site=>Node(site.ExitSiteId)?.Id==Node(route.Path[^1])?.Id))
+            .ThenBy(route=>route.Cost).ThenBy(route=>route.Path[^1],StringComparer.Ordinal).FirstOrDefault();
         if(best is not null){waitingPlanFailures.TryRemove(session.VehicleId,out _);return best;}
         var parts=new List<string>();
         if(occupiedCount>0)parts.Add($"{occupiedCount}个等待位被占用");
@@ -143,6 +183,8 @@ public sealed partial class ChargingRuntimePort
             target.ResourceId!=route.ParkingResourceId || !IsAt(session.VehicleId,route.Path[0]) || OccupiedByOther(session.VehicleId,target.Node))
             return "等桩导航的地图、停稳起点或独占停车位核验未通过。";
         var unavailable=await resources.GetUnavailableResourceIdsAsync(session.SessionId,ct);
+        if(await SharedWaitingChoices(session,unavailable,ct) is {} permitted && !permitted.Contains(route.ParkingResourceId))
+            return "等桩位置已影响满箱候车或离桩周转，重新排队。";
         var live=planner.PlanForVehicle(route.Path[0],route.Path[^1],unavailable,session.VehicleId);
         if(live is null || !live.Nodes.Select(id=>Node(id)?.AgvSiteId).SequenceEqual(route.Path,StringComparer.OrdinalIgnoreCase) ||
             live.ResourceIds.Any(id=>!route.ResourceIds.Contains(id,StringComparer.OrdinalIgnoreCase)))
@@ -209,6 +251,13 @@ public sealed partial class ChargingRuntimePort
 
 public static class ChargingWaitingSitePolicy
 {
+    public static HashSet<string> RotatingChoices(IEnumerable<string> free,Func<string,string,bool> canDepart)
+    {
+        var slots=free.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return slots.Where(candidate=>slots.Any(other=>candidate!=other && canDepart(candidate,other)))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
     public static bool Allows(MapNode node,IEnumerable<string> sharedRoleSiteIds,IEnumerable<string> excludedSiteIds)
     {
         var excluded=excludedSiteIds.ToHashSet(StringComparer.OrdinalIgnoreCase);

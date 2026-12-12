@@ -504,12 +504,14 @@ public sealed partial class ChargingService : IsolatedBackgroundService, IChargi
                 {
                     if(!port.IsAt(row.VehicleId,row.Site!.ChargingSiteId)){Hold(row,"停止后车辆不在原充电点，须核对人工移动。");return;}
                     // B07-FIX C8: wait (not Hold) for the exit road like any other vehicle; the bay stays reserved.
-                    if(!await port.AcquireExitAsync(row,ct))
+                    var planned=await port.PlanExitAsync(row,ct);
+                    if(planned is null || !await port.AcquireExitAsync(planned,ct))
                     {
                         const string waiting="停充已确认，电流归零；出口路线被其他车辆占用，保留充电位并等待路权后驶离。";
                         if(row.Message!=waiting)Save(row with {Message=waiting,UpdatedAt=Now});
                         return;
                     }
+                    if(planned!=row)row=Save(planned with {UpdatedAt=Now,Message=$"停充确认，已获得前往{planned.Site!.ExitSiteId}的离桩路权。"});
                     await SendNavigationAsync(row,true,ct);return;
                 }
                 if(TimedOut(row,options.StopTimeoutSeconds))Hold(row,"停止充电后仍有电流或状态未知，禁止驶离及释放。");
