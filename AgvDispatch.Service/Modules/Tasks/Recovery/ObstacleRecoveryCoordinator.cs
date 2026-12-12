@@ -115,7 +115,7 @@ public sealed class ObstacleRecoveryCoordinator(
                 {
                     if (!vehicles.TryGet(task.VehicleId!, out var robot) ||
                         !FreshBlocked(robot, now)) return;
-                    var step = await FindExecutingTransportStepAsync(task, cancellationToken);
+                    var step = await FindActiveTransportStepAsync(task, cancellationToken);
                     if (step is null) return;
                     var row = await CreateRecoveryAsync(task, step, robot, now, cancellationToken);
                     if (row is null) return;
@@ -2355,14 +2355,15 @@ public sealed class ObstacleRecoveryCoordinator(
             OccurredAt = _clock.GetUtcNow().UtcDateTime
         }).ExecuteCommandAsync(cancellationToken);
 
-    private async Task<DispatchTaskStepEntity?> FindExecutingTransportStepAsync(
+    private async Task<DispatchTaskStepEntity?> FindActiveTransportStepAsync(
         DispatchTaskWorkItem task,
         CancellationToken cancellationToken)
     {
         var rows = await database.Queryable<DispatchTaskStepEntity>()
             .Where(step => step.TaskId == task.TaskId &&
                            step.VendorTaskId == task.VendorTaskId &&
-                           step.Status == (int)DispatchTaskStepStatus.Executing)
+                           (step.Status == (int)DispatchTaskStepStatus.Executing ||
+                            step.Status == (int)DispatchTaskStepStatus.RetryScheduled))
             .ToListAsync(cancellationToken);
         return rows.Count == 1 && IsTransport((DispatchTaskStepType)rows[0].StepType) ? rows[0] : null;
     }

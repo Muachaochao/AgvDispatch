@@ -29,6 +29,8 @@ try
 {
     await CancelPendingOrchestratorAsync(directory);
     await MidRoadStopIsReportedAsync(directory);
+    await RetryScheduledTransportStepIsRecoverableAsync(directory);
+    await MultipleRetryScheduledTransportStepsAreRejectedAsync(directory);
     await NoRouteNeverFreezesBeforeCancelAsync(directory);
     await AutomaticClosureIsBoundedAsync(directory);
     await RearVehicleBlocksRetreatAsync(directory);
@@ -93,6 +95,75 @@ async Task MidRoadStopIsReportedAsync(string root)
           planner.Calls[0].Destination == "BUS-X" && planner.Calls[0].Vehicle == "A" &&
           planner.Calls[0].Blocked.Any(edge => edge.EdgeId == "E-SH"),
         "障碍恢复必须调用统一规划器，并把推断出的受阻有向边交给规划器");
+}
+
+// A rolling-window command can be accepted by the vendor while its task step is
+// briefly marked RetryScheduled. A fresh Blocked report must still open exactly
+// one recovery record and must not alter either business or command state.
+async Task RetryScheduledTransportStepIsRecoverableAsync(string root)
+{
+    var start = new DateTimeOffset(2026, 11, 7, 2, 10, 0, TimeSpan.Zero);
+    var h = await ObstacleHarnessFactory.BuildAsync(root, "retry-one",
+        ObstacleHarnessFactory.StationGraph(true), start, "TASK-RETRY-ONE", "STEP-RETRY-ONE");
+    await h.Db.Updateable<DispatchTaskStepEntity>()
+        .SetColumns(item => new DispatchTaskStepEntity
+        {
+            Status = (int)DispatchTaskStepStatus.RetryScheduled
+        })
+        .Where(item => item.StepId == "STEP-RETRY-ONE")
+        .ExecuteCommandAsync();
+
+    h.States.ApplyTelemetry("A", ObstacleHarnessFactory.Telemetry(start, blocked: true), TimeSpan.Zero);
+    await h.Coordinator.ObserveOnceAsync(default);
+
+    var row = RecoveryRow(h.Db, "TASK-RETRY-ONE");
+    var step = StepRow(h.Db, "STEP-RETRY-ONE");
+    Check(row.StepId == "STEP-RETRY-ONE" &&
+          row.OriginalVendorTaskId == "STEP-RETRY-ONE" &&
+          row.VehicleId == "A",
+        "单个等待重试的运输步骤在车端持续受阻时仍建立障碍恢复记录");
+    Check(step.Status == (int)DispatchTaskStepStatus.RetryScheduled &&
+          h.Gateway.CancelCalls == 0 &&
+          h.Gateway.RecoverySendCalls == 0,
+        "建立恢复记录不会直接改写等待重试步骤、取消原任务或发送替代导航");
+}
+
+async Task MultipleRetryScheduledTransportStepsAreRejectedAsync(string root)
+{
+    var start = new DateTimeOffset(2026, 11, 7, 2, 20, 0, TimeSpan.Zero);
+    var h = await ObstacleHarnessFactory.BuildAsync(root, "retry-many",
+        ObstacleHarnessFactory.StationGraph(true), start, "TASK-RETRY-MANY", "STEP-RETRY-MANY-A");
+    await h.Db.Updateable<DispatchTaskStepEntity>()
+        .SetColumns(item => new DispatchTaskStepEntity
+        {
+            Status = (int)DispatchTaskStepStatus.RetryScheduled
+        })
+        .Where(item => item.TaskId == "TASK-RETRY-MANY")
+        .ExecuteCommandAsync();
+    var now = start.UtcDateTime;
+    await h.Db.Insertable(new DispatchTaskStepEntity
+    {
+        StepId = "STEP-RETRY-MANY-B",
+        TaskId = "TASK-RETRY-MANY",
+        Sequence = 2,
+        StepType = (int)DispatchTaskStepType.GoToPickup,
+        Status = (int)DispatchTaskStepStatus.RetryScheduled,
+        SourceSite = "S",
+        DestinationSite = "BUS-X",
+        VehicleId = "A",
+        VendorTaskId = "STEP-RETRY-MANY-A",
+        CreatedAt = now,
+        UpdatedAt = now,
+        StartedAt = now
+    }).ExecuteCommandAsync();
+
+    h.States.ApplyTelemetry("A", ObstacleHarnessFactory.Telemetry(start, blocked: true), TimeSpan.Zero);
+    await h.Coordinator.ObserveOnceAsync(default);
+
+    Check(!h.Db.Queryable<ObstacleRecoveryEntity>()
+            .Where(item => item.TaskId == "TASK-RETRY-MANY")
+            .Any(),
+        "同一原命令出现多个等待重试运输步骤时拒绝猜测并保持原状态");
 }
 
 // O3: before a cancellation a route-less obstacle only warns and alarms. It must
