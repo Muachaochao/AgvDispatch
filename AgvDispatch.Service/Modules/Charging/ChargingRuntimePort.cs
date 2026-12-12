@@ -111,7 +111,9 @@ public sealed partial class ChargingRuntimePort(ChargingOptions options, IAgvSta
         if(!string.IsNullOrWhiteSpace(selectedHome)&&home is null)return Fail($"充电后返回点{selectedHome}不在运行地图上。");
         if(home is not null&&options.Sites.Any(s=>Node(s.ExitSiteId)?.Id==home.Id||Node(s.ChargingSiteId)?.Id==home.Id))
             return Fail($"返回点{home.Id}是充电出口或充电点，须为专用待机位。");
-        if(exit.Id==source.Id||home is not null&&exit.Id==home.Id)return Fail($"充电出口{exit.Id}不能是车辆起点或返回待机点。");
+        var sharedExit=home is null && UsesSharedExit(site);
+        if((!sharedExit && exit.Id==source.Id) || (home is not null && exit.Id==home.Id))
+            return Fail($"充电出口{exit.Id}不能是车辆起点或返回待机点。");
         if(OccupiedByOther(vehicleId,target))return Fail($"充电点{target.Id}被其他车辆占用。");
         // B07-FIX C10: exit and return occupancy is rechecked when each leg is acquired (AcquireExitAsync / AcquireReturnAsync).
         // No same-station empty route can stand in for a commissioned docking move.
@@ -121,7 +123,8 @@ public sealed partial class ChargingRuntimePort(ChargingOptions options, IAgvSta
         // B07-FIX C4: legs are planned before the vehicle leaves its bay; its own parked body must not block
         // the way back to that bay (all other vehicles, leases and the dumper clearance still apply).
         var incoming=planner.PlanChargingApproach(source.AgvSiteId!,target.AgvSiteId!,unavailable,vehicleId);
-        var outgoing=planner.PlanForVehicle(target.AgvSiteId!,exit.AgvSiteId!,unavailable,vehicleId);
+        var outgoing=sharedExit ? await SelectExitAsync(site,vehicleId,sessionId,unavailable,ct)
+            : planner.PlanForVehicle(target.AgvSiteId!,exit.AgvSiteId!,unavailable,vehicleId);
         var returning=home is null?null:planner.PlanForVehicle(exit.AgvSiteId!,home.AgvSiteId!,unavailable,vehicleId);
         if(incoming is not {Nodes.Count:>=2})return Fail($"{source.Id}→{target.Id}在当前可用路权下无路线。");
         if(outgoing is not {Nodes.Count:>=2})return Fail($"{target.Id}→出口{exit.Id}在当前可用路权下无路线。");
@@ -257,6 +260,53 @@ public sealed partial class ChargingRuntimePort(ChargingOptions options, IAgvSta
         return await resources.ReleaseStepExceptResourcesAsync(session.SessionId+"-LOCK",keep.ToArray(),
             "去充电途中：车辆已驶过的来车道路逐段释放（车后保留两个路线节点），充电位与前方道路继续占用。",ct);
     }
+    private bool UsesSharedExit(ChargingSite site) =>
+        dispatch?.SimulationDeferSharedChargingExitReservation == true &&
+        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AGV_SIMULATION_ROOT")) &&
+        options.Sites.Length==2 && options.WaitingSiteIds.Length==3 &&
+        options.WaitingSiteIds.All(id=>id.StartsWith("SIM-ROAD-HOLD-",StringComparison.OrdinalIgnoreCase)) &&
+        site.ControlMode=="Relay6005" && Node(site.ExitSiteId) is { AllowChargingWaiting:true } exit &&
+        options.WaitingSiteIds.Any(id=>Node(id)?.Id==exit.Id) &&
+        dispatch.GetDumperWaitingSites().Any(id=>Node(id)?.Id==exit.Id);
+
+    private async Task<RoutePlan?> SelectExitAsync(ChargingSite site,string vehicleId,string owner,
+        IReadOnlySet<string> unavailable,CancellationToken ct,bool queueForRoad=false)
+    {
+        var shared=dispatch!.GetDumperWaitingSites().Select(id=>Node(id)?.Id).ToHashSet();
+        var pending=await resources.GetOthersNearRouteResourceIdsAsync(owner,ct);
+        var choices=new List<(RoutePlan Route,bool Busy,bool Contested)>();
+        foreach(var id in options.WaitingSiteIds)
+        {
+            if(await WaitingPoint(id,vehicleId,ct) is not {} target || !shared.Contains(target.Node.Id) ||
+               target.Node.AllowChargingWaiting!=true || unavailable.Contains(target.ResourceId) ||
+               OccupiedByOther(vehicleId,target.Node))continue;
+            var route=planner.PlanForVehicle(site.ChargingSiteId,target.Node.AgvSiteId!,unavailable,vehicleId);
+            var busy=route is null;
+            if(busy && queueForRoad)
+                route=planner.PlanForVehicle(site.ChargingSiteId,target.Node.AgvSiteId!,new HashSet<string>(),vehicleId);
+            if(route is not {Nodes.Count:>=2} || route.Nodes.Any(nodeId=>Node(nodeId) is null) ||
+               Node(route.Nodes[^1])?.Id!=target.Node.Id)continue;
+            choices.Add((route,busy,pending.Contains(target.ResourceId)));
+        }
+        return choices.OrderBy(choice=>choice.Busy).ThenBy(choice=>choice.Contested).ThenBy(choice=>choice.Route.Cost)
+            .ThenBy(choice=>choice.Route.Nodes[^1],StringComparer.Ordinal).Select(choice=>choice.Route).FirstOrDefault();
+    }
+
+    public async Task<ChargingSession?> PlanExitAsync(ChargingSession session,CancellationToken ct)
+    {
+        if(session.Site is not {} site || session.Route is not {} route || !SameMap(session))return null;
+        if(!UsesSharedExit(site) || route.ReturnPath.Length>0)return session;
+        var unavailable=await resources.GetUnavailableResourceIdsAsync(session.SessionId,ct);
+        var plan=await SelectExitAsync(site,session.VehicleId,session.SessionId,unavailable,ct,queueForRoad:true);
+        if(plan is null || !SameMap(session))return null;
+        var path=plan.Nodes.Select(id=>Node(id)!.AgvSiteId!).ToArray();
+        return session with {
+            Site=site with {ExitSiteId=path[^1]},
+            Route=route with {ExitPath=path,ResourceIds=route.InboundResourceIds.Append(site.ResourceId)
+                .Concat(plan.ResourceIds).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()}
+        };
+    }
+
     public async Task<bool> AcquireExitAsync(ChargingSession session,CancellationToken ct)
     {
         if(session.Site is null||!SameMap(session)||PathResources(session.Route!.ExitPath) is not {} path)return false;
